@@ -46,7 +46,7 @@ env:
   # The GPU arch the artifact targets. CI runners have no GPU, so it is passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: gfx11-generic
-  SCCACHE_CACHE_SIZE: "200M"
+  SCCACHE_CACHE_SIZE: "512M"
 
 jobs:
   build_required:
@@ -176,7 +176,7 @@ jobs:
           path: ${{ runner.workspace }}/llvm-install
           # Keyed on the pinned commit, with an AMDGPU prefix so this
           # does not collide with the X86 Linux Build cache.
-          key: linux-llvm-amdgpu-${{ steps.llvm.outputs.commit }}
+          key: capacity-512m-install-${{ github.run_id }}-${{ steps.llvm.outputs.commit }}
 
       - name: Restore LLVM sccache directory
         id: llvm-sccache
@@ -184,8 +184,8 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-llvm
-          key: sccache-llvm-linux-rmt-${{ env.SCCACHE_KEY_DATE }}
-          restore-keys: sccache-llvm-linux-rmt-
+          key: capacity-512m-llvm-rmt-${{ env.SCCACHE_KEY_DATE }}
+          restore-keys: capacity-512m-llvm-rmt-
 
       - name: Build LLVM/MLIR/LLD from source
         if: steps.cache-llvm.outputs.cache-hit != 'true'
@@ -240,7 +240,7 @@ jobs:
           key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl
 
       - name: Save LLVM sccache directory
-        if: github.ref_name == 'main' && steps.llvm-sccache.outcome == 'success' && steps.llvm-sccache.outputs.cache-hit != 'true'
+        if: github.ref_name == 'validation-rmt-512m' && steps.llvm-sccache.outcome == 'success' && steps.llvm-sccache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
@@ -381,9 +381,9 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-rmt-${{ env.SCCACHE_KEY_DATE }}
+          key: capacity-512m-project-rmt-${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-linux-rmt-
+            capacity-512m-project-rmt-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -392,7 +392,7 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/llvm-install
-          key: linux-llvm-amdgpu-${{ needs.deps-linux-rmt.outputs.llvm_commit }}
+          key: capacity-512m-install-${{ github.run_id }}-${{ needs.deps-linux-rmt.outputs.llvm_commit }}
           fail-on-cache-miss: true
 
       - name: Restore ONNX Runtime install prefix
@@ -732,9 +732,9 @@ jobs:
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
       - name: Save sccache directory
-        if: always() && github.ref_name == 'main'
+        if: always() && github.ref_name == 'validation-rmt-512m'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-rmt-${{ env.SCCACHE_KEY_DATE }}
+          key: capacity-512m-project-rmt-${{ env.SCCACHE_KEY_DATE }}
