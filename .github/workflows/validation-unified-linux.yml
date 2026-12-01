@@ -1,0 +1,602 @@
+name: Validate one Linux LLVM package for both consumers
+'on':
+  push:
+    branches:
+    - validation-unified-linux
+permissions:
+  actions: read
+  contents: read
+jobs:
+  llvm:
+    uses: ./.github/workflows/linux-llvm-build.yml
+    with:
+      variant: x86-amdgpu
+      name: unified-linux-test
+      sha: f035b2b9a54225f61da18fd5abc4489df189dc57
+  build-linux:
+    needs:
+    - llvm
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Check HIPDNN_EP_DISABLE_VENDOR_BLAS wiring is intact
+      run: 'set -euo pipefail
+
+        fail=0
+
+        check() { grep -q "$1" "$2" || { echo "ERROR: missing ''$1'' in $2"; fail=1; }; }
+
+        check "option(HIPDNN_EP_DISABLE_VENDOR_BLAS" CMakeLists.txt
+
+        check "HIPDNN_EP_DISABLE_VENDOR_BLAS" lib/Runtime/CMakeLists.txt
+
+        check "ifndef HIPDNN_EP_DISABLE_VENDOR_BLAS" lib/Compiler/CompilerDriver.cpp
+
+        check "ifdef HIPDNN_EP_DISABLE_VENDOR_BLAS" lib/Runtime/real/vendor_blas_stub.cpp
+
+        check "vendor_blas_stub" lib/Runtime/CMakeLists.txt
+
+        [ "$fail" = 0 ] || { echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring is broken"; exit 1; }
+
+        echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring OK"
+
+        '
+    - name: Free disk space
+      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+      with:
+        tool-cache: false
+        docker-images: true
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: false
+        swap-storage: false
+    - name: Setup Python 3.14
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+      with:
+        python-version: '3.14'
+    - name: Install build toolchain
+      run: "set -euo pipefail\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends \\\n  build-essential ninja-build git ca-certificates curl\n#\
+        \ backend-mlir-compiler needs cmake >= 3.29; pip cmake wins over apt's.\npython3 -m pip install --upgrade pip\n# numpy/wheel/setuptools/packaging are needed\
+        \ at ORT configure time:\n# --build_wheel makes onnxruntime_python.cmake run find_package(Python\n# ... NumPy), which fails the generate step if numpy is\
+        \ absent.\n# requests: OGA build.py's util.dependency_resolver imports it at\n# module load (the pinned Python 3.14 has no preinstalled requests).\npython3\
+        \ -m pip install cmake ninja lit numpy wheel setuptools packaging requests\ncmake --version\nninja --version\n"
+    - name: Prepare sccache local cache
+      run: 'echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
+
+        echo "SCCACHE_KEY_DATE=$(date -u +''%Y%m%d'')" >> $GITHUB_ENV
+
+        '
+    - name: Restore sccache directory
+      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/sccache-dir
+        key: sccache-standard-linux-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+        restore-keys: 'sccache-standard-linux-${{ github.ref }}:
+
+          sccache-standard-linux-refs/heads/${{ github.event.repository.default_branch }}:
+
+          '
+    - name: Setup sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Download LLVM distribution
+      uses: actions/download-artifact@v4
+      with:
+        artifact-ids: ${{ needs.llvm.outputs.artifact_id }}
+        github-token: ${{ github.token }}
+        run-id: ${{ github.run_id }}
+        path: ${{ runner.temp }}/llvm-package
+        merge-multiple: true
+    - name: Install LLVM distribution
+      run: 'prefix="$(dirname "$GITHUB_WORKSPACE")/llvm-install"
+
+        mkdir -p "$prefix"
+
+        tar --zstd -xf "$RUNNER_TEMP/llvm-package/llvm.tar.zst" -C "$prefix"
+
+        rm "$RUNNER_TEMP/llvm-package/llvm.tar.zst"
+
+        '
+    - name: Cache ONNX Runtime install prefix
+      id: cache-ort
+      uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/ort-install
+        key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl
+    - name: Checkout ONNX Runtime v${{ env.ONNXRUNTIME_VERSION }}
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        repository: mingyueliuh/onnxruntime
+        ref: v${{ env.ONNXRUNTIME_VERSION }}
+        path: source-onnxruntime
+        submodules: true
+        fetch-depth: 1
+        show-progress: false
+    - name: Apply ONNX Runtime PR patches
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      working-directory: source-onnxruntime
+      env:
+        ORT_PRS: ${{ env.ONNXRUNTIME_PR_PATCHES }}
+      run: "set -euo pipefail\nprs=\"$(echo \"$ORT_PRS\" | xargs || true)\"\nif [ -z \"$prs\" ]; then\n  echo \"ONNXRUNTIME_PR_PATCHES is empty; nothing to apply\"\
+        \n  exit 0\nfi\nfor pr in $prs; do\n  url=\"https://github.com/microsoft/onnxruntime/pull/${pr}.patch\"\n  echo \"Fetching $url\"\n  # github.com throttles\
+        \ raw .patch fetches with HTTP 429; retry with\n  # backoff (--retry-all-errors covers 429/5xx) to ride out the limit.\n  curl -fsSL --retry 6 --retry-delay\
+        \ 10 --retry-all-errors \\\n    \"$url\" -o \"/tmp/ort-pr-${pr}.patch\"\n  echo \"Applying PR #${pr}\"\n  git apply --whitespace=nowarn \"/tmp/ort-pr-${pr}.patch\"\
+        \ndone\n"
+    - name: Build ONNX Runtime
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      working-directory: source-onnxruntime
+      run: "set -euo pipefail\n./build.sh \\\n  --config Release \\\n  --build_shared_lib \\\n  --parallel \\\n  --compile_no_warning_as_error \\\n  --skip_submodule_sync\
+        \ \\\n  --build_dir \"${{ runner.workspace }}/build-onnxruntime\" \\\n  --skip_tests \\\n  --cmake_generator Ninja \\\n  --build_wheel \\\n  --cmake_extra_defines\
+        \ \\\n    CMAKE_C_COMPILER_LAUNCHER=sccache \\\n    CMAKE_CXX_COMPILER_LAUNCHER=sccache\n"
+    - name: Install ORT into ort-install
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      run: "set -euo pipefail\n# ORT's Linux build.sh writes to <build_dir>/Release.\ncmake --install \"${{ runner.workspace }}/build-onnxruntime/Release\" \\\n \
+        \ --prefix \"${{ runner.workspace }}/ort-install\"\n# perf_test is not a cmake install target; copy it into the cached prefix.\nPERF=$(find \"${{ runner.workspace\
+        \ }}/build-onnxruntime\" -name onnxruntime_perf_test -type f | head -1)\nif [ -z \"$PERF\" ]; then\n  echo \"ERROR: onnxruntime_perf_test not found in build\
+        \ tree\"\n  exit 1\nfi\nmkdir -p \"${{ runner.workspace }}/ort-install/bin\"\ncp \"$PERF\" \"${{ runner.workspace }}/ort-install/bin/\"\n# Cache the ORT Python\
+        \ wheel inside ort-install so it rides the same\n# cache key. Output: build-onnxruntime/Release/dist/onnxruntime-<ver>-cp<py>-linux_x86_64.whl\nORT_WHEEL=$(find\
+        \ \"${{ runner.workspace }}/build-onnxruntime\" \\\n  -name \"onnxruntime-*.whl\" -type f | head -1)\nif [ -z \"$ORT_WHEEL\" ]; then\n  echo \"ERROR: onnxruntime\
+        \ wheel not found in build tree (need --build_wheel)\"\n  exit 1\nfi\nmkdir -p \"${{ runner.workspace }}/ort-install/wheels\"\ncp \"$ORT_WHEEL\" \"${{ runner.workspace\
+        \ }}/ort-install/wheels/\"\necho \"Cached ORT wheel: $(basename \"$ORT_WHEEL\")\"\n"
+    - name: Build onnx-hipdnn-ep
+      run: "set -euo pipefail\nsccache --zero-stats\ntrap 'sccache --show-stats' EXIT\npython3 build.py \\\n  --config Release \\\n  --hip_arch \"${{ env.HIP_ARCHITECTURES\
+        \ }}\" \\\n  --cmake_prefix_path \"${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install\"\n"
+    - name: Check libhipgpu.so ELF contract
+      run: 'set -euo pipefail
+
+        BUILD="${{ runner.workspace }}/build/$(basename "$PWD")"
+
+        THEROCK="$BUILD/_therock"
+
+        export LD_LIBRARY_PATH="${THEROCK}/lib:${LD_LIBRARY_PATH:-}"
+
+        ctest --test-dir "$BUILD" -C Release -R ''^HipGpuElfContract$'' --output-on-failure
+
+        '
+    - name: Cache OGA artifacts
+      id: cache-oga
+      uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/oga-artifacts
+        key: linux-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
+    - name: Checkout OGA
+      if: steps.cache-oga.outputs.cache-hit != 'true'
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        repository: pschlan-amd/onnxruntime-genai
+        ref: v${{ env.OGA_VERSION }}
+        submodules: recursive
+        path: onnxruntime-genai
+        fetch-depth: 0
+        show-progress: false
+    - name: Apply OGA PR patches
+      if: steps.cache-oga.outputs.cache-hit != 'true'
+      working-directory: onnxruntime-genai
+      env:
+        OGA_PRS: ${{ env.OGA_PR_PATCHES }}
+      run: "set -euo pipefail\nprs=\"$(echo \"$OGA_PRS\" | xargs || true)\"\nif [ -z \"$prs\" ]; then\n  echo \"OGA_PR_PATCHES is empty; nothing to apply\"\n  exit\
+        \ 0\nfi\n# pull/<n>.diff is the PR's net diff against its merge base. Replaying\n# pull/<n>.patch with `git am` drops the conflict resolution of any\n# \"\
+        merge main\" commit in the PR.\n# --3way is required, not an optimization: a PR branched off main\n# carries context lines that main has since edited but\
+        \ the pinned tag\n# has not, and a plain apply rejects those hunks. The merge keeps the\n# tag's version of every line the PR did not touch, so unrelated\
+        \ main\n# commits stay out; a hunk needing code absent from the tag conflicts\n# and fails the step. Tests are excluded because OGA does not build\n# them\
+        \ and their fixtures do conflict; OGA's own CI workflows are\n# excluded because the build does not use them and some no longer\n# exist at the pinned tag.\
+        \ Markdown is excluded because the build\n# does not read it and doc edits across the listed PRs conflict.\nfor pr in $prs; do\n  url=\"https://github.com/microsoft/onnxruntime-genai/pull/${pr}.diff\"\
+        \n  echo \"Fetching $url\"\n  # github.com throttles raw .diff fetches with HTTP 429; retry with\n  # backoff (--retry-all-errors covers 429/5xx) to ride\
+        \ out the limit.\n  curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors \\\n    \"$url\" -o \"/tmp/oga-pr-${pr}.diff\"\n  echo \"Applying PR #${pr}\"\
+        \n  git apply --whitespace=nowarn --3way --exclude='test/*' \\\n    --exclude='.github/*' --exclude='*.md' \"/tmp/oga-pr-${pr}.diff\" \\\n    || { echo \"\
+        PR #${pr} failed to apply\"; exit 1; }\ndone\n"
+    - name: Build OGA
+      if: steps.cache-oga.outputs.cache-hit != 'true'
+      run: "set -euo pipefail\nART=\"${{ runner.workspace }}/oga-artifacts\"\nORT_PREFIX=\"${{ runner.workspace }}/ort-install\"\nORT_HOME=\"${{ runner.workspace\
+        \ }}/oga-ort-home\"\nmkdir -p \"$ORT_HOME/include\" \"$ORT_HOME/lib\"\n# ORT_HOME wants flat C API headers + the .so. Source-built ORT nests\n# headers under\
+        \ include/onnxruntime/; the prebuilt tgz is already flat.\nif [ -d \"$ORT_PREFIX/include/onnxruntime\" ]; then\n  cp -r \"$ORT_PREFIX/include/onnxruntime/.\"\
+        \ \"$ORT_HOME/include/\"\nelse\n  cp -r \"$ORT_PREFIX/include/.\" \"$ORT_HOME/include/\"\nfi\ncp -a \"$ORT_PREFIX\"/lib/libonnxruntime.so* \"$ORT_HOME/lib/\"\
+        \ 2>/dev/null || true\ncp -a \"$ORT_PREFIX\"/lib/libonnxruntime_providers_shared.so* \"$ORT_HOME/lib/\" 2>/dev/null || true\n# ENABLE_TESTS=OFF is not redundant\
+        \ with --skip_tests: build.py only\n# turns the option off for mobile targets, so on desktop --skip_tests\n# skips *running* the tests while still building\
+        \ them. This job needs\n# only the shared library, model_benchmark and the wheel.\npython3 onnxruntime-genai/build.py \\\n  --config Release \\\n  --cmake_generator\
+        \ Ninja \\\n  --no_telemetry \\\n  --ort_home \"$ORT_HOME\" \\\n  --skip_tests --skip_examples \\\n  --parallel \\\n  --build_dir \"${{ runner.workspace }}/build-oga\"\
+        \ \\\n  --cmake_extra_defines \\\n    ENABLE_TESTS=OFF \\\n    CMAKE_C_COMPILER_LAUNCHER=sccache \\\n    CMAKE_CXX_COMPILER_LAUNCHER=sccache\nmkdir -p \"\
+        $ART\"\ncp \"${{ runner.workspace }}/build-oga/Release/benchmark/c/model_benchmark\" \"$ART/\"\ncp -a \"${{ runner.workspace }}/build-oga/Release\"/libonnxruntime-genai.so*\
+        \ \"$ART/\"\n# Cache the OGA python wheel alongside the other OGA artifacts.\nOGA_WHEEL=$(find \"${{ runner.workspace }}/build-oga\" \\\n  -name \"onnxruntime_genai-*.whl\"\
+        \ -type f | head -1)\nif [ -z \"$OGA_WHEEL\" ]; then\n  echo \"ERROR: onnxruntime_genai wheel not found in build tree\"\n  exit 1\nfi\ncp \"$OGA_WHEEL\" \"\
+        $ART/\"\necho \"Cached OGA wheel: $(basename \"$OGA_WHEEL\")\"\n"
+    - name: Install OGA artifacts into install/
+      run: 'set -euo pipefail
+
+        ART="${{ runner.workspace }}/oga-artifacts"
+
+        cp "$ART/model_benchmark" "${{ runner.workspace }}/install/bin/"
+
+        cp -a "$ART"/libonnxruntime-genai.so* "${{ runner.workspace }}/install/lib/"
+
+        '
+    - name: Bundle runtime .so + verify closure
+      run: "set -euo pipefail\nINSTALL=\"${{ runner.workspace }}/install\"\nORT=\"${{ runner.workspace }}/ort-install\"\n# build.py builds into <workspace>/build/<checkout-dir-name>/\
+        \ (REPO.parent\n# / build / REPO.name), so derive _therock from the checkout dir name\n# instead of hardcoding it -- otherwise a repo rename (onnx-hipdnn-ep\
+        \ ->\n# hip-ep) silently points this at an empty dir and the closure check below\n# fails with \"libamdhip64.so.7 => not found\". This step runs in the default\n\
+        # cwd (github.workspace = the checkout), matching windows-build.yml's\n# `$(basename \"$PWD\")` idiom.\nTHEROCK=\"${{ runner.workspace }}/build/$(basename\
+        \ \"$PWD\")/_therock\"\n# The renamed AMDGPU OGA integration dlopen's libamdgpu-ep.so; the\n# project still builds the EP as libhipgpu.so. Ship the expected\n\
+        # filename so the genai auto-loader resolves it (deps + closure below\n# then cover the copy too).\ncp -a \"$INSTALL/lib/libhipgpu.so\" \"$INSTALL/lib/libamdgpu-ep.so\"\
+        \nstage_pass() {\n  LD_LIBRARY_PATH=\"$THEROCK/lib:$ORT/lib:$INSTALL/lib\" ldd \"$@\" 2>/dev/null \\\n    | awk -v p=\"$ORT\" 'index($3, p) == 1 {print $3}'\
+        \ | sort -u \\\n    | while read -r src; do\n        dst=\"$INSTALL/lib/$(basename \"$src\")\"\n        [ -e \"$dst\" ] && continue\n        cp -a \"$src\"\
+        \ \"$dst\"\n        real=$(readlink -f \"$src\"); rb=$(basename \"$real\")\n        if [ \"$rb\" != \"$(basename \"$src\")\" ] && [ ! -e \"$INSTALL/lib/$rb\"\
+        \ ]; then\n          cp -a \"$real\" \"$INSTALL/lib/\"\n        fi\n      done\n}\nstage_pass \\\n  \"$INSTALL\"/lib/libhipgpu.so \\\n  \"$INSTALL\"/bin/hip-compiler\
+        \ \\\n  \"$INSTALL\"/bin/hip-onnx-runner \\\n  \"$INSTALL\"/bin/hip-test \\\n  \"$INSTALL\"/bin/model_benchmark\nprev=0\nfor _ in 1 2 3 4; do\n  mapfile -t\
+        \ libs < <(find \"$INSTALL/lib\" -maxdepth 1 -name 'lib*.so*' -type f)\n  [ \"${#libs[@]}\" -eq 0 ] && break\n  stage_pass \"${libs[@]}\"\n  cnt=$(find \"\
+        $INSTALL/lib\" -maxdepth 1 -name 'lib*.so*' -type f | wc -l)\n  [ \"$cnt\" -eq \"$prev\" ] && break\n  prev=$cnt\ndone\necho \"[stage] $(find \"$INSTALL/lib\"\
+        \ -name 'lib*.so*' | wc -l) lib*.so* in $INSTALL/lib\"\nfail=0\nwhile IFS= read -r t; do\n  u=$(LD_LIBRARY_PATH=\"$INSTALL/lib:$THEROCK/lib\" ldd \"$t\" 2>&1\
+        \ | grep -F \"not found\" || true)\n  if [ -n \"$u\" ]; then echo \"ERROR: unresolved deps in $t:\"; echo \"$u\"; fail=1; fi\ndone < <(\n  find \"$INSTALL/bin\"\
+        \ -maxdepth 1 -type f -executable 2>/dev/null\n  find \"$INSTALL/lib\" -maxdepth 1 -name 'lib*.so*' -type f 2>/dev/null\n)\n[ \"$fail\" = 0 ] || { echo \"\
+        ERROR: install/ is not self-contained\"; exit 1; }\necho \"[verify] install/ closure OK\"\n"
+    - name: Bundle clang/lld toolchain
+      run: "set -euo pipefail\nLLVM=\"${{ runner.workspace }}/llvm-install\"\nBIN=\"${{ runner.workspace }}/install/bin\"\nLIB=\"${{ runner.workspace }}/install/lib\"\
+        \nmkdir -p \"$BIN\" \"$LIB\"\nshopt -s nullglob\n# Only the driver + ELF linker are used by the runtime per-model link\n# (`clang++ -shared -fuse-ld=lld`,\
+        \ a pure host link). Skip the dev tools\n# (clang-format/-repl/-tidy/-scan-deps/...), the offload helpers\n# (clang-offload-*/-linker-wrapper -- we never\
+        \ compile device code via\n# clang, comgr does), and the non-ELF linkers (lld-link/ld64.lld) to\n# keep the package lean. cp -a keeps the clang++->clang->clang-NN\
+        \ and\n# ld.lld->lld symlinks; the real binaries are copied by the globs.\nfor f in \"$LLVM\"/bin/clang \"$LLVM\"/bin/clang++ \"$LLVM\"/bin/clang-[0-9]* \\\
+        \n         \"$LLVM\"/bin/lld \"$LLVM\"/bin/ld.lld; do\n  cp -a \"$f\" \"$BIN/\"\ndone\n# clang resource dir (builtins/crt the -shared link may reference).\n\
+        # clang resolves this as <bindir>/../lib/clang at runtime.\n[ -d \"$LLVM/lib/clang\" ] && cp -a \"$LLVM/lib/clang\" \"$LIB/\" || true\n# Copy only non-system\
+        \ shared-lib deps (static LLVM => normally none).\nfor b in \"$BIN\"/clang \"$BIN\"/clang-[0-9]* \"$BIN\"/lld; do\n  [ -f \"$b\" ] || continue\n  ldd \"$b\"\
+        \ 2>/dev/null | awk '$3 ~ /^\\// && $3 !~ /^\\/(usr|lib|lib64)\\// {print $3}'\ndone | sort -u | while read -r src; do\n  [ -e \"$LIB/$(basename \"$src\"\
+        )\" ] || cp -a \"$src\" \"$LIB/\"\ndone\n\"$BIN/clang++\" --version | head -1\n"
+    - name: Stage Linux GPU test package
+      run: "set -euo pipefail\nmkdir -p staging/bin staging/lib staging/etc\n# install/bin already carries our from-source clang/lld (bundled above)\n# next to the\
+        \ other tools; install/lib/clang holds clang's resource dir.\n# No separate llvm/ path: a single staging/bin on PATH is self-contained.\ncp -a \"${{ runner.workspace\
+        \ }}/install/bin/.\" staging/bin/\ncp -a \"${{ runner.workspace }}/install/lib/.\" staging/lib/\n\n# onnxruntime_perf_test only exists on the from-source\
+        \ ORT path\n# (ONNXRUNTIME_PR_PATCHES); the prebuilt release tarball omits it.\nif [ -f \"${{ runner.workspace }}/ort-install/bin/onnxruntime_perf_test\"\
+        \ ]; then\n  cp \"${{ runner.workspace }}/ort-install/bin/onnxruntime_perf_test\" staging/bin/\nelse\n  echo \"note: onnxruntime_perf_test not present (prebuilt\
+        \ ORT path) \u2014 skipping\"\nfi\n\ncp \"${{ github.workspace }}/etc/morphizen_config.json\" staging/etc/\n\n# Smoke: per-arch kernel SO must sit next to\
+        \ libhipgpu.so (the EP, named\n# via morphizen_OUTPUT_NAME); the EP anchors dlopen via dladdr() + RPATH=$ORIGIN.\nKERNEL_SO=\"staging/lib/libcustom_kernels_${{\
+        \ env.HIP_ARCHITECTURES }}.so\"\nif [ ! -f \"$KERNEL_SO\" ]; then\n  echo \"ERROR: $KERNEL_SO missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES\
+        \ }})\"\n  ls -1 staging/lib/ | head -40\n  exit 1\nfi\necho \"OK: $(basename \"$KERNEL_SO\") present\"\n\nrm -f staging/lib/libHipCInterface.a \\\n     \
+        \ staging/lib/libcpptrace.a \\\n      staging/lib/libdwarf.a \\\n      staging/lib/libzstd.a\nrm -rf staging/lib/pkgconfig\nrm -f staging/bin/morphizen_config.json\n\
+        \n# Python wheels (ORT + OGA) under staging/wheels/. Both are cached\n# inside ort-install/wheels and oga-artifacts, so cache hits restore\n# them without\
+        \ rebuilding ORT / OGA.\nmkdir -p staging/wheels\nORT_WHEEL=$(find \"${{ runner.workspace }}/ort-install/wheels\" \\\n  -name \"onnxruntime-*.whl\" -type\
+        \ f | head -1)\nOGA_WHEEL=$(find \"${{ runner.workspace }}/oga-artifacts\" \\\n  -name \"onnxruntime_genai-*.whl\" -type f | head -1)\nif [ -z \"$ORT_WHEEL\"\
+        \ ] || [ -z \"$OGA_WHEEL\" ]; then\n  echo \"ERROR: wheel(s) missing\"\n  echo \"  ORT=$ORT_WHEEL OGA=$OGA_WHEEL\"\n  exit 1\nfi\ncp \"$ORT_WHEEL\" \"$OGA_WHEEL\"\
+        \ staging/wheels/\n\nchmod +x staging/bin/* 2>/dev/null || true\n\necho \"=== Staged package contents ===\"\nfind staging/ -maxdepth 3 \\( -type f -o -type\
+        \ l \\) | sort\necho \"=== Staged package size ===\"\ndu -sh staging/\n"
+    - name: Upload Linux GPU test package
+      uses: actions/upload-artifact@v4
+      with:
+        name: linux-gpu-test-package
+        path: staging/
+        retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
+    - name: Save sccache directory
+      if: always()
+      continue-on-error: true
+      uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/sccache-dir
+        key: sccache-standard-linux-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+    env:
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: ''
+      HIP_ARCHITECTURES: gfx11-generic
+      SCCACHE_CACHE_SIZE: 200M
+  deps-linux-rmt:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+    - name: Checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Check HIPDNN_EP_DISABLE_VENDOR_BLAS wiring is intact
+      run: 'set -euo pipefail
+
+        fail=0
+
+        check() { grep -q "$1" "$2" || { echo "ERROR: missing ''$1'' in $2"; fail=1; }; }
+
+        check "option(HIPDNN_EP_DISABLE_VENDOR_BLAS" CMakeLists.txt
+
+        check "HIPDNN_EP_DISABLE_VENDOR_BLAS" lib/Runtime/CMakeLists.txt
+
+        check "ifndef HIPDNN_EP_DISABLE_VENDOR_BLAS" lib/Compiler/CompilerDriver.cpp
+
+        check "ifdef HIPDNN_EP_DISABLE_VENDOR_BLAS" lib/Runtime/real/vendor_blas_stub.cpp
+
+        check "vendor_blas_stub" lib/Runtime/CMakeLists.txt
+
+        [ "$fail" = 0 ] || { echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring is broken"; exit 1; }
+
+        echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring OK"
+
+        '
+    - name: Free disk space
+      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+      with:
+        tool-cache: false
+        docker-images: true
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: false
+        swap-storage: false
+    - name: Setup Python 3.14
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+      with:
+        python-version: '3.14'
+    - name: Install build toolchain
+      run: "set -euo pipefail\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends \\\n  build-essential ninja-build git ca-certificates curl\n#\
+        \ backend-mlir-compiler needs cmake >= 3.29; pip cmake wins over apt's.\npython3 -m pip install --upgrade pip\n# numpy/wheel/setuptools/packaging are needed\
+        \ at ORT configure time:\n# --build_wheel makes onnxruntime_python.cmake run find_package(Python\n# ... NumPy), which fails the generate step if numpy is\
+        \ absent.\n# requests: OGA build.py's util.dependency_resolver imports it at\n# module load (the pinned Python 3.14 has no preinstalled requests).\npython3\
+        \ -m pip install cmake ninja lit numpy wheel setuptools packaging requests\ncmake --version\nninja --version\n"
+    - name: Prepare sccache local cache
+      run: 'echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
+
+        echo "SCCACHE_KEY_DATE=$(date -u +''%Y%m%d'')" >> $GITHUB_ENV
+
+        '
+    - name: Setup sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Cache ONNX Runtime install prefix
+      id: cache-ort
+      uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/ort-install
+        key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl
+    - name: Checkout ONNX Runtime v${{ env.ONNXRUNTIME_VERSION }}
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        repository: mingyueliuh/onnxruntime
+        ref: v${{ env.ONNXRUNTIME_VERSION }}
+        path: source-onnxruntime
+        submodules: true
+        fetch-depth: 1
+        show-progress: false
+    - name: Apply ONNX Runtime PR patches
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      working-directory: source-onnxruntime
+      env:
+        ORT_PRS: ${{ env.ONNXRUNTIME_PR_PATCHES }}
+      run: "set -euo pipefail\nprs=\"$(echo \"$ORT_PRS\" | xargs || true)\"\nif [ -z \"$prs\" ]; then\n  echo \"ONNXRUNTIME_PR_PATCHES is empty; nothing to apply\"\
+        \n  exit 0\nfi\nfor pr in $prs; do\n  url=\"https://github.com/microsoft/onnxruntime/pull/${pr}.patch\"\n  echo \"Fetching $url\"\n  # github.com throttles\
+        \ raw .patch fetches with HTTP 429; retry with\n  # backoff (--retry-all-errors covers 429/5xx) to ride out the limit.\n  curl -fsSL --retry 6 --retry-delay\
+        \ 10 --retry-all-errors \\\n    \"$url\" -o \"/tmp/ort-pr-${pr}.patch\"\n  echo \"Applying PR #${pr}\"\n  git apply --whitespace=nowarn \"/tmp/ort-pr-${pr}.patch\"\
+        \ndone\n"
+    - name: Build ONNX Runtime
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      working-directory: source-onnxruntime
+      run: "set -euo pipefail\n./build.sh \\\n  --config Release \\\n  --build_shared_lib \\\n  --parallel \\\n  --compile_no_warning_as_error \\\n  --skip_submodule_sync\
+        \ \\\n  --build_dir \"${{ runner.workspace }}/build-onnxruntime\" \\\n  --skip_tests \\\n  --cmake_generator Ninja \\\n  --build_wheel \\\n  --cmake_extra_defines\
+        \ \\\n    CMAKE_C_COMPILER_LAUNCHER=sccache \\\n    CMAKE_CXX_COMPILER_LAUNCHER=sccache\n"
+    - name: Install ORT into ort-install
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      run: "set -euo pipefail\n# ORT's Linux build.sh writes to <build_dir>/Release.\ncmake --install \"${{ runner.workspace }}/build-onnxruntime/Release\" \\\n \
+        \ --prefix \"${{ runner.workspace }}/ort-install\"\n# perf_test is not a cmake install target; copy it into the cached prefix.\nPERF=$(find \"${{ runner.workspace\
+        \ }}/build-onnxruntime\" -name onnxruntime_perf_test -type f | head -1)\nif [ -z \"$PERF\" ]; then\n  echo \"ERROR: onnxruntime_perf_test not found in build\
+        \ tree\"\n  exit 1\nfi\nmkdir -p \"${{ runner.workspace }}/ort-install/bin\"\ncp \"$PERF\" \"${{ runner.workspace }}/ort-install/bin/\"\n# Cache the ORT Python\
+        \ wheel inside ort-install so it rides the same\n# cache key. Output: build-onnxruntime/Release/dist/onnxruntime-<ver>-cp<py>-linux_x86_64.whl\nORT_WHEEL=$(find\
+        \ \"${{ runner.workspace }}/build-onnxruntime\" \\\n  -name \"onnxruntime-*.whl\" -type f | head -1)\nif [ -z \"$ORT_WHEEL\" ]; then\n  echo \"ERROR: onnxruntime\
+        \ wheel not found in build tree (need --build_wheel)\"\n  exit 1\nfi\nmkdir -p \"${{ runner.workspace }}/ort-install/wheels\"\ncp \"$ORT_WHEEL\" \"${{ runner.workspace\
+        \ }}/ort-install/wheels/\"\necho \"Cached ORT wheel: $(basename \"$ORT_WHEEL\")\"\n"
+    env:
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: ''
+      HIP_ARCHITECTURES: gfx11-generic
+      SCCACHE_CACHE_SIZE: 1G
+  build-linux-rmt:
+    needs:
+    - llvm
+    - deps-linux-rmt
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+    - name: Checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Free disk space
+      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+      with:
+        tool-cache: false
+        docker-images: true
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: false
+        swap-storage: false
+    - name: Setup Python 3.14
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+      with:
+        python-version: '3.14'
+    - name: Install build toolchain
+      run: "set -euo pipefail\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends \\\n  build-essential ninja-build git ca-certificates curl\npython3\
+        \ -m pip install --upgrade pip\npython3 -m pip install cmake ninja lit numpy wheel setuptools packaging requests\ncmake --version\nninja --version\n"
+    - name: Prepare sccache local cache
+      run: 'echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
+
+        echo "SCCACHE_KEY_DATE=$(date -u +''%Y%m%d'')" >> $GITHUB_ENV
+
+        '
+    - name: Restore sccache directory
+      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/sccache-dir
+        key: sccache-linux-rmt-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+        restore-keys: 'sccache-linux-rmt-${{ github.ref }}:
+
+          sccache-linux-rmt-refs/heads/${{ github.event.repository.default_branch }}:
+
+          '
+    - name: Setup sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Download LLVM distribution
+      uses: actions/download-artifact@v4
+      with:
+        artifact-ids: ${{ needs.llvm.outputs.artifact_id }}
+        github-token: ${{ github.token }}
+        run-id: ${{ github.run_id }}
+        path: ${{ runner.temp }}/llvm-package
+        merge-multiple: true
+    - name: Install LLVM distribution
+      run: 'prefix="$(dirname "$GITHUB_WORKSPACE")/llvm-install"
+
+        mkdir -p "$prefix"
+
+        tar --zstd -xf "$RUNNER_TEMP/llvm-package/llvm.tar.zst" -C "$prefix"
+
+        rm "$RUNNER_TEMP/llvm-package/llvm.tar.zst"
+
+        '
+    - name: Restore ONNX Runtime install prefix
+      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/ort-install
+        key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl
+        fail-on-cache-miss: true
+    - name: Build onnx-hipdnn-ep
+      run: "set -euo pipefail\nsccache --zero-stats\ntrap 'sccache --show-stats' EXIT\npython3 build.py \\\n  --config Release \\\n  --hip_arch \"${{ env.HIP_ARCHITECTURES\
+        \ }}\" \\\n  --cmake_prefix_path \"${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install\" \\\n  --cmake_extra_defines ENABLE_ROCMLIRTRITON=ON\n"
+    - name: Check libhipgpu.so ELF contract
+      run: 'set -euo pipefail
+
+        BUILD="${{ runner.workspace }}/build/$(basename "$PWD")"
+
+        THEROCK="$BUILD/_therock"
+
+        export LD_LIBRARY_PATH="${THEROCK}/lib:${LD_LIBRARY_PATH:-}"
+
+        ctest --test-dir "$BUILD" -C Release -R ''^HipGpuElfContract$'' --output-on-failure
+
+        '
+    - name: Cache OGA artifacts
+      id: cache-oga
+      uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/oga-artifacts
+        key: linux-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
+    - name: Checkout OGA
+      if: steps.cache-oga.outputs.cache-hit != 'true'
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        repository: pschlan-amd/onnxruntime-genai
+        ref: v${{ env.OGA_VERSION }}
+        submodules: recursive
+        path: onnxruntime-genai
+        fetch-depth: 0
+        show-progress: false
+    - name: Apply OGA PR patches
+      if: steps.cache-oga.outputs.cache-hit != 'true'
+      working-directory: onnxruntime-genai
+      env:
+        OGA_PRS: ${{ env.OGA_PR_PATCHES }}
+      run: "set -euo pipefail\nprs=\"$(echo \"$OGA_PRS\" | xargs || true)\"\nif [ -z \"$prs\" ]; then\n  echo \"OGA_PR_PATCHES is empty; nothing to apply\"\n  exit\
+        \ 0\nfi\n# pull/<n>.diff is the PR's net diff against its merge base. Replaying\n# pull/<n>.patch with `git am` drops the conflict resolution of any\n# \"\
+        merge main\" commit in the PR.\n# --3way is required, not an optimization: a PR branched off main\n# carries context lines that main has since edited but\
+        \ the pinned tag\n# has not, and a plain apply rejects those hunks. The merge keeps the\n# tag's version of every line the PR did not touch, so unrelated\
+        \ main\n# commits stay out; a hunk needing code absent from the tag conflicts\n# and fails the step. Tests are excluded because OGA does not build\n# them\
+        \ and their fixtures do conflict; OGA's own CI workflows are\n# excluded because the build does not use them and some no longer\n# exist at the pinned tag.\n\
+        for pr in $prs; do\n  url=\"https://github.com/microsoft/onnxruntime-genai/pull/${pr}.diff\"\n  echo \"Fetching $url\"\n  # github.com throttles raw .diff\
+        \ fetches with HTTP 429; retry with\n  # backoff (--retry-all-errors covers 429/5xx) to ride out the limit.\n  curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors\
+        \ \\\n    \"$url\" -o \"/tmp/oga-pr-${pr}.diff\"\n  echo \"Applying PR #${pr}\"\n  git apply --whitespace=nowarn --3way --exclude='test/*' \\\n    --exclude='.github/*'\
+        \ \"/tmp/oga-pr-${pr}.diff\" \\\n    || { echo \"PR #${pr} failed to apply\"; exit 1; }\ndone\n"
+    - name: Build OGA
+      if: steps.cache-oga.outputs.cache-hit != 'true'
+      run: "set -euo pipefail\nART=\"${{ runner.workspace }}/oga-artifacts\"\nORT_PREFIX=\"${{ runner.workspace }}/ort-install\"\nORT_HOME=\"${{ runner.workspace\
+        \ }}/oga-ort-home\"\nmkdir -p \"$ORT_HOME/include\" \"$ORT_HOME/lib\"\n# ORT_HOME wants flat C API headers + the .so. Source-built ORT nests\n# headers under\
+        \ include/onnxruntime/; the prebuilt tgz is already flat.\nif [ -d \"$ORT_PREFIX/include/onnxruntime\" ]; then\n  cp -r \"$ORT_PREFIX/include/onnxruntime/.\"\
+        \ \"$ORT_HOME/include/\"\nelse\n  cp -r \"$ORT_PREFIX/include/.\" \"$ORT_HOME/include/\"\nfi\ncp -a \"$ORT_PREFIX\"/lib/libonnxruntime.so* \"$ORT_HOME/lib/\"\
+        \ 2>/dev/null || true\ncp -a \"$ORT_PREFIX\"/lib/libonnxruntime_providers_shared.so* \"$ORT_HOME/lib/\" 2>/dev/null || true\n# ENABLE_TESTS=OFF is not redundant\
+        \ with --skip_tests: build.py only\n# turns the option off for mobile targets, so on desktop --skip_tests\n# skips *running* the tests while still building\
+        \ them. This job needs\n# only the shared library, model_benchmark and the wheel.\npython3 onnxruntime-genai/build.py \\\n  --config Release \\\n  --cmake_generator\
+        \ Ninja \\\n  --no_telemetry \\\n  --ort_home \"$ORT_HOME\" \\\n  --skip_tests --skip_examples \\\n  --parallel \\\n  --build_dir \"${{ runner.workspace }}/build-oga\"\
+        \ \\\n  --cmake_extra_defines \\\n    ENABLE_TESTS=OFF \\\n    CMAKE_C_COMPILER_LAUNCHER=sccache \\\n    CMAKE_CXX_COMPILER_LAUNCHER=sccache\nmkdir -p \"\
+        $ART\"\ncp \"${{ runner.workspace }}/build-oga/Release/benchmark/c/model_benchmark\" \"$ART/\"\ncp -a \"${{ runner.workspace }}/build-oga/Release\"/libonnxruntime-genai.so*\
+        \ \"$ART/\"\n# Cache the OGA python wheel alongside the other OGA artifacts.\nOGA_WHEEL=$(find \"${{ runner.workspace }}/build-oga\" \\\n  -name \"onnxruntime_genai-*.whl\"\
+        \ -type f | head -1)\nif [ -z \"$OGA_WHEEL\" ]; then\n  echo \"ERROR: onnxruntime_genai wheel not found in build tree\"\n  exit 1\nfi\ncp \"$OGA_WHEEL\" \"\
+        $ART/\"\necho \"Cached OGA wheel: $(basename \"$OGA_WHEEL\")\"\n"
+    - name: Install OGA artifacts into install/
+      run: 'set -euo pipefail
+
+        ART="${{ runner.workspace }}/oga-artifacts"
+
+        cp "$ART/model_benchmark" "${{ runner.workspace }}/install/bin/"
+
+        cp -a "$ART"/libonnxruntime-genai.so* "${{ runner.workspace }}/install/lib/"
+
+        '
+    - name: Bundle runtime .so + verify closure
+      run: "set -euo pipefail\nINSTALL=\"${{ runner.workspace }}/install\"\nORT=\"${{ runner.workspace }}/ort-install\"\n# build.py builds into <workspace>/build/<checkout-dir-name>/\
+        \ (REPO.parent\n# / build / REPO.name), so derive _therock from the checkout dir name\n# instead of hardcoding it -- otherwise a repo rename (onnx-hipdnn-ep\
+        \ ->\n# hip-ep) silently points this at an empty dir and the closure check below\n# fails with \"libamdhip64.so.7 => not found\". This step runs in the default\n\
+        # cwd (github.workspace = the checkout), matching windows-build.yml's\n# `$(basename \"$PWD\")` idiom.\nTHEROCK=\"${{ runner.workspace }}/build/$(basename\
+        \ \"$PWD\")/_therock\"\n# The renamed AMDGPU OGA integration dlopen's libamdgpu-ep.so; the\n# project still builds the EP as libhipgpu.so. Ship the expected\n\
+        # filename so the genai auto-loader resolves it (deps + closure below\n# then cover the copy too).\ncp -a \"$INSTALL/lib/libhipgpu.so\" \"$INSTALL/lib/libamdgpu-ep.so\"\
+        \nstage_pass() {\n  LD_LIBRARY_PATH=\"$THEROCK/lib:$ORT/lib:$INSTALL/lib\" ldd \"$@\" 2>/dev/null \\\n    | awk -v p=\"$ORT\" 'index($3, p) == 1 {print $3}'\
+        \ | sort -u \\\n    | while read -r src; do\n        dst=\"$INSTALL/lib/$(basename \"$src\")\"\n        [ -e \"$dst\" ] && continue\n        cp -a \"$src\"\
+        \ \"$dst\"\n        real=$(readlink -f \"$src\"); rb=$(basename \"$real\")\n        if [ \"$rb\" != \"$(basename \"$src\")\" ] && [ ! -e \"$INSTALL/lib/$rb\"\
+        \ ]; then\n          cp -a \"$real\" \"$INSTALL/lib/\"\n        fi\n      done\n}\nstage_pass \\\n  \"$INSTALL\"/lib/libhipgpu.so \\\n  \"$INSTALL\"/bin/hip-compiler\
+        \ \\\n  \"$INSTALL\"/bin/hip-onnx-runner \\\n  \"$INSTALL\"/bin/hip-test \\\n  \"$INSTALL\"/bin/model_benchmark\nprev=0\nfor _ in 1 2 3 4; do\n  mapfile -t\
+        \ libs < <(find \"$INSTALL/lib\" -maxdepth 1 -name 'lib*.so*' -type f)\n  [ \"${#libs[@]}\" -eq 0 ] && break\n  stage_pass \"${libs[@]}\"\n  cnt=$(find \"\
+        $INSTALL/lib\" -maxdepth 1 -name 'lib*.so*' -type f | wc -l)\n  [ \"$cnt\" -eq \"$prev\" ] && break\n  prev=$cnt\ndone\necho \"[stage] $(find \"$INSTALL/lib\"\
+        \ -name 'lib*.so*' | wc -l) lib*.so* in $INSTALL/lib\"\nfail=0\nwhile IFS= read -r t; do\n  u=$(LD_LIBRARY_PATH=\"$INSTALL/lib:$THEROCK/lib\" ldd \"$t\" 2>&1\
+        \ | grep -F \"not found\" || true)\n  if [ -n \"$u\" ]; then echo \"ERROR: unresolved deps in $t:\"; echo \"$u\"; fail=1; fi\ndone < <(\n  find \"$INSTALL/bin\"\
+        \ -maxdepth 1 -type f -executable 2>/dev/null\n  find \"$INSTALL/lib\" -maxdepth 1 -name 'lib*.so*' -type f 2>/dev/null\n)\n[ \"$fail\" = 0 ] || { echo \"\
+        ERROR: install/ is not self-contained\"; exit 1; }\necho \"[verify] install/ closure OK\"\n"
+    - name: Bundle clang/lld toolchain
+      run: "set -euo pipefail\nLLVM=\"${{ runner.workspace }}/llvm-install\"\nBIN=\"${{ runner.workspace }}/install/bin\"\nLIB=\"${{ runner.workspace }}/install/lib\"\
+        \nmkdir -p \"$BIN\" \"$LIB\"\nshopt -s nullglob\n# Only the driver + ELF linker are used by the runtime per-model link\n# (`clang++ -shared -fuse-ld=lld`,\
+        \ a pure host link). Skip the dev tools\n# (clang-format/-repl/-tidy/-scan-deps/...), the offload helpers\n# (clang-offload-*/-linker-wrapper -- we never\
+        \ compile device code via\n# clang, comgr does), and the non-ELF linkers (lld-link/ld64.lld) to\n# keep the package lean. cp -a keeps the clang++->clang->clang-NN\
+        \ and\n# ld.lld->lld symlinks; the real binaries are copied by the globs.\nfor f in \"$LLVM\"/bin/clang \"$LLVM\"/bin/clang++ \"$LLVM\"/bin/clang-[0-9]* \\\
+        \n         \"$LLVM\"/bin/lld \"$LLVM\"/bin/ld.lld; do\n  cp -a \"$f\" \"$BIN/\"\ndone\n# clang resource dir (builtins/crt the -shared link may reference).\n\
+        # clang resolves this as <bindir>/../lib/clang at runtime.\n[ -d \"$LLVM/lib/clang\" ] && cp -a \"$LLVM/lib/clang\" \"$LIB/\" || true\n# Copy only non-system\
+        \ shared-lib deps (static LLVM => normally none).\nfor b in \"$BIN\"/clang \"$BIN\"/clang-[0-9]* \"$BIN\"/lld; do\n  [ -f \"$b\" ] || continue\n  ldd \"$b\"\
+        \ 2>/dev/null | awk '$3 ~ /^\\// && $3 !~ /^\\/(usr|lib|lib64)\\// {print $3}'\ndone | sort -u | while read -r src; do\n  [ -e \"$LIB/$(basename \"$src\"\
+        )\" ] || cp -a \"$src\" \"$LIB/\"\ndone\n\"$BIN/clang++\" --version | head -1\n"
+    - name: Stage Linux GPU test package
+      run: "set -euo pipefail\nmkdir -p staging/bin staging/lib staging/etc\n# install/bin already carries our from-source clang/lld (bundled above)\n# next to the\
+        \ other tools; install/lib/clang holds clang's resource dir.\n# No separate llvm/ path: a single staging/bin on PATH is self-contained.\ncp -a \"${{ runner.workspace\
+        \ }}/install/bin/.\" staging/bin/\ncp -a \"${{ runner.workspace }}/install/lib/.\" staging/lib/\n\n# onnxruntime_perf_test only exists on the from-source\
+        \ ORT path\n# (ONNXRUNTIME_PR_PATCHES); the prebuilt release tarball omits it.\nif [ -f \"${{ runner.workspace }}/ort-install/bin/onnxruntime_perf_test\"\
+        \ ]; then\n  cp \"${{ runner.workspace }}/ort-install/bin/onnxruntime_perf_test\" staging/bin/\nelse\n  echo \"note: onnxruntime_perf_test not present (prebuilt\
+        \ ORT path) \u2014 skipping\"\nfi\n\ncp \"${{ github.workspace }}/etc/morphizen_config.json\" staging/etc/\n\n# Smoke: per-arch kernel SO must sit next to\
+        \ libhipgpu.so (the EP, named\n# via morphizen_OUTPUT_NAME); the EP anchors dlopen via dladdr() + RPATH=$ORIGIN.\nKERNEL_SO=\"staging/lib/libcustom_kernels_${{\
+        \ env.HIP_ARCHITECTURES }}.so\"\nif [ ! -f \"$KERNEL_SO\" ]; then\n  echo \"ERROR: $KERNEL_SO missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES\
+        \ }})\"\n  ls -1 staging/lib/ | head -40\n  exit 1\nfi\necho \"OK: $(basename \"$KERNEL_SO\") present\"\n\nrm -f staging/lib/libHipCInterface.a \\\n     \
+        \ staging/lib/libcpptrace.a \\\n      staging/lib/libdwarf.a \\\n      staging/lib/libzstd.a\nrm -rf staging/lib/pkgconfig\nrm -f staging/bin/morphizen_config.json\n\
+        \n# Python wheels (ORT + OGA) under staging/wheels/. Both are cached\n# inside ort-install/wheels and oga-artifacts, so cache hits restore\n# them without\
+        \ rebuilding ORT / OGA.\nmkdir -p staging/wheels\nORT_WHEEL=$(find \"${{ runner.workspace }}/ort-install/wheels\" \\\n  -name \"onnxruntime-*.whl\" -type\
+        \ f | head -1)\nOGA_WHEEL=$(find \"${{ runner.workspace }}/oga-artifacts\" \\\n  -name \"onnxruntime_genai-*.whl\" -type f | head -1)\nif [ -z \"$ORT_WHEEL\"\
+        \ ] || [ -z \"$OGA_WHEEL\" ]; then\n  echo \"ERROR: wheel(s) missing\"\n  echo \"  ORT=$ORT_WHEEL OGA=$OGA_WHEEL\"\n  exit 1\nfi\ncp \"$ORT_WHEEL\" \"$OGA_WHEEL\"\
+        \ staging/wheels/\n\nchmod +x staging/bin/* 2>/dev/null || true\n\necho \"=== Staged package contents ===\"\nfind staging/ -maxdepth 3 \\( -type f -o -type\
+        \ l \\) | sort\necho \"=== Staged package size ===\"\ndu -sh staging/\n"
+    - name: Upload Linux GPU test package
+      uses: actions/upload-artifact@v4
+      with:
+        name: linux-gpu-test-package-rmt
+        path: staging/
+        retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
+    - name: Save sccache directory
+      if: always()
+      continue-on-error: true
+      uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/sccache-dir
+        key: sccache-linux-rmt-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+    env:
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: ''
+      HIP_ARCHITECTURES: gfx11-generic
+      SCCACHE_CACHE_SIZE: 1G
