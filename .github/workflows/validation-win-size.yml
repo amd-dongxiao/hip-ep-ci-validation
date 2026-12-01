@@ -1,0 +1,558 @@
+name: Windows RMT capacity experiment
+'on':
+  push:
+    branches:
+    - validation-win-rmt-size
+permissions:
+  contents: read
+env:
+  ONNXRUNTIME_VERSION: 1.31.0
+  ONNXRUNTIME_PR_PATCHES: ''
+  OGA_VERSION: 0.19.0
+  OGA_PR_PATCHES: ''
+  ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+  AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+  AMDGPU_PR_PATCHES: ''
+  SCCACHE_CACHE_SIZE: 200M
+jobs:
+  ort:
+    runs-on: windows-2022
+    concurrency:
+      group: deps-ort-${{ github.ref }}-${{ github.sha }}
+      cancel-in-progress: false
+    outputs:
+      cache_key: ${{ steps.key.outputs.value }}
+    steps:
+    - name: Compute cache key
+      id: key
+      shell: bash
+      run: echo "value=dep-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}" >> "$GITHUB_OUTPUT"
+    - name: Probe ort-install
+      id: cache-ort
+      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/ort-install
+        key: ${{ steps.key.outputs.value }}
+    - name: Setup Python 3.14
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+      with:
+        python-version: '3.14'
+    - name: Setup MSVC environment
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Checkout ONNX Runtime v${{ env.ONNXRUNTIME_VERSION }}
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        repository: mingyueliuh/onnxruntime
+        ref: v${{ env.ONNXRUNTIME_VERSION }}
+        path: source-onnxruntime
+        submodules: true
+        fetch-depth: 1
+        show-progress: false
+    - name: Apply ONNX Runtime PR patches
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      shell: pwsh
+      working-directory: ${{ github.workspace }}\source-onnxruntime
+      env:
+        ORT_PRS: ${{ env.ONNXRUNTIME_PR_PATCHES }}
+      run: "$prs = $env:ORT_PRS.Trim()\nif (-not $prs) {\n  Write-Host \"ONNXRUNTIME_PR_PATCHES is empty; nothing to apply\"\n  exit 0\n}\nforeach ($pr in $prs -split '\\s+') {\n  if (-not $pr) { continue\
+        \ }\n  $url = \"https://github.com/microsoft/onnxruntime/pull/$pr.patch\"\n  $tmp = Join-Path $env:RUNNER_TEMP \"ort-pr-$pr.patch\"\n  Write-Host \"Fetching $url\"\n  Invoke-WebRequest -Uri $url\
+        \ -OutFile $tmp -UseBasicParsing\n  Write-Host \"Applying PR #$pr\"\n  git apply --whitespace=nowarn $tmp\n  if ($LASTEXITCODE -ne 0) {\n    throw \"PR #$pr failed to apply (exit $LASTEXITCODE)\"\
+        \n  }\n}\n"
+    - name: Build ONNX Runtime
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      shell: cmd
+      run: "cd /d \"${{ github.workspace }}\\source-onnxruntime\"\ncall build.bat ^\n  --config Release ^\n  --build_shared_lib ^\n  --parallel ^\n  --compile_no_warning_as_error ^\n  --skip_submodule_sync\
+        \ ^\n  --build_dir \"${{ runner.workspace }}\\build-onnxruntime\" ^\n  --skip_tests ^\n  --disable_memleak_checker ^\n  --use_dml ^\n  --cmake_generator Ninja ^\n  --build_wheel\n"
+    - name: Install ORT into ort-install
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      shell: bash
+      run: "cmake --install \"${{ runner.workspace }}/build-onnxruntime/Release\" \\\n  --prefix \"${{ runner.workspace }}/ort-install\"\n# perf_test is not a cmake install target; copy manually so it lands\n\
+        # in ort-install (cached) rather than the ephemeral build directory.\nPERF_TEST=$(find \"${{ runner.workspace }}/build-onnxruntime\" \\\n  -name \"onnxruntime_perf_test.exe\" -type f | head -1)\n\
+        if [ -z \"$PERF_TEST\" ]; then\n  echo \"ERROR: onnxruntime_perf_test.exe not found in build tree\"\n  exit 1\nfi\ncp \"$PERF_TEST\" \"${{ runner.workspace }}/ort-install/bin/\"\n# DirectML.dll\
+        \ is not installed by cmake --install; copy manually.\nDML_DLL=$(find \"${{ runner.workspace }}/build-onnxruntime\" \\\n  -path \"*/x64-win/DirectML.dll\" -type f | head -1)\nif [ -z \"$DML_DLL\"\
+        \ ]; then\n  echo \"ERROR: DirectML.dll not found in build tree\"\n  exit 1\nfi\ncp \"$DML_DLL\" \"${{ runner.workspace }}/ort-install/bin/\"\n# Cache the cp314 ORT Python wheel inside ort-install\
+        \ so it\n# rides the same cache key as the rest of the ORT artifacts.\n# Output path: build-onnxruntime/Release/dist/onnxruntime_directml-1.31.0-cp314-cp314-win_amd64.whl\nORT_WHEEL=$(find \"${{\
+        \ runner.workspace }}/build-onnxruntime\" \\\n  -name \"onnxruntime_directml-*.whl\" -type f | head -1)\nif [ -z \"$ORT_WHEEL\" ]; then\n  echo \"ERROR: onnxruntime_directml wheel not found in build\
+        \ tree\"\n  exit 1\nfi\nmkdir -p \"${{ runner.workspace }}/ort-install/wheels\"\ncp \"$ORT_WHEEL\" \"${{ runner.workspace }}/ort-install/wheels/\"\necho \"Cached ORT wheel: $(basename \"$ORT_WHEEL\"\
+        )\"\n"
+    - name: Save ort-install
+      if: steps.cache-ort.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/ort-install
+        key: ${{ steps.key.outputs.value }}
+    - name: Upload ort-install
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.key.outputs.value }}
+        path: ${{ runner.workspace }}/ort-install
+        if-no-files-found: error
+        retention-days: 1
+  llvm_200M_cold:
+    runs-on: windows-2022
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx1170
+      SCCACHE_CACHE_SIZE: 200M
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: '2875'
+      AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+      AMDGPU_PR_PATCHES: ''
+    steps:
+    - name: Checkout
+      id: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Setup MSVC environment
+      id: msvc
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Select object directory
+      shell: bash
+      run: echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-llvm" >> "$GITHUB_ENV"
+    - name: Setup sccache
+      id: sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Resolve LLVM commit
+      id: deps
+      shell: bash
+      run: "set -euo pipefail\nDEPS_HASH=$(git rev-parse --short=12 HEAD:cmake/deps.txt)\nEP_REF=\"${{ env.AMDGPU_EP_REF }}\"\nAMDPR_KEY=\"${{ env.AMDGPU_PR_PATCHES }}\"\nAMDPR_KEY=\"${AMDPR_KEY// /-}\"\
+        \nLINE=$(grep -E '^llvm_project;' cmake/deps.txt)\nLLVM_URL=$(echo \"$LINE\" | cut -d';' -f2)\nLLVM_REF=$(echo \"$LINE\" | cut -d';' -f3)\nLLVM_COMMIT=\"$LLVM_REF\"\nif ! [[ \"$LLVM_COMMIT\" =~\
+        \ ^[0-9a-f]{40}$ ]]; then\n  echo \"ERROR: deps.txt llvm_project must pin a full commit, got '$LLVM_REF'\" >&2\n  exit 1\nfi\necho \"url=$LLVM_URL\" >> \"$GITHUB_OUTPUT\"\necho \"ref=$LLVM_REF\"\
+        \ >> \"$GITHUB_OUTPUT\"\necho \"commit=$LLVM_COMMIT\" >> \"$GITHUB_OUTPUT\"\necho \"llvm=dep-llvm-amdgpu-${LLVM_COMMIT}\" >> \"$GITHUB_OUTPUT\"\n"
+    - name: Build LLVM/MLIR/LLD with AMDGPU
+      id: build-llvm
+      env:
+        SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
+        SCCACHE_SERVER_PORT: '4227'
+      shell: bash
+      run: "# Shallow fetch of the deps.txt llvm_project commit. The cmake\n# project lives at llvm/. AMDGPU stays enabled; only the source changed.\nSRC=\"${{ runner.workspace }}/llvm-project\"\ngit init\
+        \ \"$SRC\"\ngit -C \"$SRC\" remote add origin \"${{ steps.deps.outputs.url }}\"\ngit -C \"$SRC\" fetch --depth 1 origin \"${{ steps.deps.outputs.commit }}\"\ngit -C \"$SRC\" checkout FETCH_HEAD\n\
+        launcher=()\nif command -v sccache >/dev/null; then\n  launcher=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)\n  trap 'sccache --show-stats' EXIT\nfi\ncmake \"${launcher[@]}\"\
+        \ -G Ninja -S \"$SRC/llvm\" -B \"${{ runner.workspace }}/build-llvm\" \\\n  -DCMAKE_BUILD_TYPE=Release \\\n  -DLLVM_ENABLE_PROJECTS=\"clang;mlir;lld\" \\\n  -DLLVM_TARGETS_TO_BUILD=\"X86;AMDGPU\"\
+        \ \\\n  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \\\n  -DCMAKE_INSTALL_PREFIX=\"${{ runner.workspace }}/llvm-install\" \\\n  -DLLVM_ENABLE_RTTI=ON \\\n  -DLLVM_ENABLE_ZLIB=OFF \\\n  -DLLVM_ENABLE_ZSTD=OFF\
+        \ \\\n  -DLLVM_INCLUDE_TESTS=OFF \\\n  -DLLVM_INCLUDE_EXAMPLES=OFF \\\n  -DLLVM_INCLUDE_BENCHMARKS=OFF \\\n  -DLLVM_BUILD_TOOLS=ON \\\n  -DLLVM_INSTALL_UTILS=ON\ncmake --build \"${{ runner.workspace\
+        \ }}/build-llvm\" --target install\n"
+    - name: Save measured objects
+      uses: actions/cache/save@v4
+      with:
+        key: win-rmt-size-${{ github.run_id }}-llvm-200M
+        path: ${{ runner.workspace }}/sccache-llvm
+    - uses: actions/upload-artifact@v4
+      with:
+        name: windows-rmt-llvm-prefix
+        path: ${{ runner.workspace }}/llvm-install
+        retention-days: 1
+        if-no-files-found: error
+  llvm_200M_warm:
+    runs-on: windows-2022
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx1170
+      SCCACHE_CACHE_SIZE: 200M
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: '2875'
+      AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+      AMDGPU_PR_PATCHES: ''
+    steps:
+    - name: Checkout
+      id: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Setup MSVC environment
+      id: msvc
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Restore measured objects
+      uses: actions/cache/restore@v4
+      with:
+        key: win-rmt-size-${{ github.run_id }}-llvm-200M
+        path: ${{ runner.workspace }}/sccache-llvm
+        fail-on-cache-miss: true
+    - name: Select object directory
+      shell: bash
+      run: echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-llvm" >> "$GITHUB_ENV"
+    - name: Setup sccache
+      id: sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Resolve LLVM commit
+      id: deps
+      shell: bash
+      run: "set -euo pipefail\nDEPS_HASH=$(git rev-parse --short=12 HEAD:cmake/deps.txt)\nEP_REF=\"${{ env.AMDGPU_EP_REF }}\"\nAMDPR_KEY=\"${{ env.AMDGPU_PR_PATCHES }}\"\nAMDPR_KEY=\"${AMDPR_KEY// /-}\"\
+        \nLINE=$(grep -E '^llvm_project;' cmake/deps.txt)\nLLVM_URL=$(echo \"$LINE\" | cut -d';' -f2)\nLLVM_REF=$(echo \"$LINE\" | cut -d';' -f3)\nLLVM_COMMIT=\"$LLVM_REF\"\nif ! [[ \"$LLVM_COMMIT\" =~\
+        \ ^[0-9a-f]{40}$ ]]; then\n  echo \"ERROR: deps.txt llvm_project must pin a full commit, got '$LLVM_REF'\" >&2\n  exit 1\nfi\necho \"url=$LLVM_URL\" >> \"$GITHUB_OUTPUT\"\necho \"ref=$LLVM_REF\"\
+        \ >> \"$GITHUB_OUTPUT\"\necho \"commit=$LLVM_COMMIT\" >> \"$GITHUB_OUTPUT\"\necho \"llvm=dep-llvm-amdgpu-${LLVM_COMMIT}\" >> \"$GITHUB_OUTPUT\"\n"
+    - name: Build LLVM/MLIR/LLD with AMDGPU
+      id: build-llvm
+      env:
+        SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
+        SCCACHE_SERVER_PORT: '4227'
+      shell: bash
+      run: "# Shallow fetch of the deps.txt llvm_project commit. The cmake\n# project lives at llvm/. AMDGPU stays enabled; only the source changed.\nSRC=\"${{ runner.workspace }}/llvm-project\"\ngit init\
+        \ \"$SRC\"\ngit -C \"$SRC\" remote add origin \"${{ steps.deps.outputs.url }}\"\ngit -C \"$SRC\" fetch --depth 1 origin \"${{ steps.deps.outputs.commit }}\"\ngit -C \"$SRC\" checkout FETCH_HEAD\n\
+        launcher=()\nif command -v sccache >/dev/null; then\n  launcher=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)\n  trap 'sccache --show-stats' EXIT\nfi\ncmake \"${launcher[@]}\"\
+        \ -G Ninja -S \"$SRC/llvm\" -B \"${{ runner.workspace }}/build-llvm\" \\\n  -DCMAKE_BUILD_TYPE=Release \\\n  -DLLVM_ENABLE_PROJECTS=\"clang;mlir;lld\" \\\n  -DLLVM_TARGETS_TO_BUILD=\"X86;AMDGPU\"\
+        \ \\\n  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \\\n  -DCMAKE_INSTALL_PREFIX=\"${{ runner.workspace }}/llvm-install\" \\\n  -DLLVM_ENABLE_RTTI=ON \\\n  -DLLVM_ENABLE_ZLIB=OFF \\\n  -DLLVM_ENABLE_ZSTD=OFF\
+        \ \\\n  -DLLVM_INCLUDE_TESTS=OFF \\\n  -DLLVM_INCLUDE_EXAMPLES=OFF \\\n  -DLLVM_INCLUDE_BENCHMARKS=OFF \\\n  -DLLVM_BUILD_TOOLS=ON \\\n  -DLLVM_INSTALL_UTILS=ON\ncmake --build \"${{ runner.workspace\
+        \ }}/build-llvm\" --target install\n"
+    needs:
+    - llvm_200M_cold
+  ep_200M_cold:
+    runs-on: windows-2022
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx1170
+      SCCACHE_CACHE_SIZE: 200M
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: '2875'
+      AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+      AMDGPU_PR_PATCHES: ''
+    steps:
+    - name: Checkout
+      id: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Setup MSVC environment
+      id: msvc
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Setup Python 3.14
+      id: setup-python
+      uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+      with:
+        python-version: '3.14'
+    - name: Install pip dependencies
+      id: pip
+      run: pip install lit requests
+    - uses: actions/download-artifact@v4
+      with:
+        name: dep-ort-1.31.0-ortpr-
+        path: ${{ runner.workspace }}/ort-install
+    - uses: actions/download-artifact@v4
+      with:
+        name: windows-rmt-llvm-prefix
+        path: ${{ runner.workspace }}/llvm-install
+    - name: Select object directory
+      shell: bash
+      run: echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+    - name: Setup sccache
+      id: sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Build hip-ep
+      id: build
+      shell: bash
+      run: "sccache --zero-stats\ntrap 'sccache --show-stats' EXIT\npython build.py \\\n  --config Release \\\n  --cmake_generator Ninja \\\n  --hip_arch \"${{ env.HIP_ARCHITECTURES }}\" \\\n  --cmake_prefix_path\
+        \ \"${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install\" \\\n  --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \\\n  --cmake_extra_defines ENABLE_ROCMLIRTRITON=ON\n"
+    - name: Save measured objects
+      uses: actions/cache/save@v4
+      with:
+        key: win-rmt-size-${{ github.run_id }}-ep-200M
+        path: ${{ runner.workspace }}/sccache-dir
+    needs:
+    - ort
+    - llvm_200M_cold
+  ep_200M_warm:
+    runs-on: windows-2022
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx1170
+      SCCACHE_CACHE_SIZE: 200M
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: '2875'
+      AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+      AMDGPU_PR_PATCHES: ''
+    steps:
+    - name: Checkout
+      id: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Setup MSVC environment
+      id: msvc
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Setup Python 3.14
+      id: setup-python
+      uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+      with:
+        python-version: '3.14'
+    - name: Install pip dependencies
+      id: pip
+      run: pip install lit requests
+    - uses: actions/download-artifact@v4
+      with:
+        name: dep-ort-1.31.0-ortpr-
+        path: ${{ runner.workspace }}/ort-install
+    - uses: actions/download-artifact@v4
+      with:
+        name: windows-rmt-llvm-prefix
+        path: ${{ runner.workspace }}/llvm-install
+    - name: Restore measured objects
+      uses: actions/cache/restore@v4
+      with:
+        key: win-rmt-size-${{ github.run_id }}-ep-200M
+        path: ${{ runner.workspace }}/sccache-dir
+        fail-on-cache-miss: true
+    - name: Select object directory
+      shell: bash
+      run: echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+    - name: Setup sccache
+      id: sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Build hip-ep
+      id: build
+      shell: bash
+      run: "sccache --zero-stats\ntrap 'sccache --show-stats' EXIT\npython build.py \\\n  --config Release \\\n  --cmake_generator Ninja \\\n  --hip_arch \"${{ env.HIP_ARCHITECTURES }}\" \\\n  --cmake_prefix_path\
+        \ \"${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install\" \\\n  --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \\\n  --cmake_extra_defines ENABLE_ROCMLIRTRITON=ON\n"
+    needs:
+    - ort
+    - llvm_200M_cold
+    - ep_200M_cold
+  llvm_1G_cold:
+    runs-on: windows-2022
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx1170
+      SCCACHE_CACHE_SIZE: 1G
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: '2875'
+      AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+      AMDGPU_PR_PATCHES: ''
+    steps:
+    - name: Checkout
+      id: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Setup MSVC environment
+      id: msvc
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Select object directory
+      shell: bash
+      run: echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-llvm" >> "$GITHUB_ENV"
+    - name: Setup sccache
+      id: sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Resolve LLVM commit
+      id: deps
+      shell: bash
+      run: "set -euo pipefail\nDEPS_HASH=$(git rev-parse --short=12 HEAD:cmake/deps.txt)\nEP_REF=\"${{ env.AMDGPU_EP_REF }}\"\nAMDPR_KEY=\"${{ env.AMDGPU_PR_PATCHES }}\"\nAMDPR_KEY=\"${AMDPR_KEY// /-}\"\
+        \nLINE=$(grep -E '^llvm_project;' cmake/deps.txt)\nLLVM_URL=$(echo \"$LINE\" | cut -d';' -f2)\nLLVM_REF=$(echo \"$LINE\" | cut -d';' -f3)\nLLVM_COMMIT=\"$LLVM_REF\"\nif ! [[ \"$LLVM_COMMIT\" =~\
+        \ ^[0-9a-f]{40}$ ]]; then\n  echo \"ERROR: deps.txt llvm_project must pin a full commit, got '$LLVM_REF'\" >&2\n  exit 1\nfi\necho \"url=$LLVM_URL\" >> \"$GITHUB_OUTPUT\"\necho \"ref=$LLVM_REF\"\
+        \ >> \"$GITHUB_OUTPUT\"\necho \"commit=$LLVM_COMMIT\" >> \"$GITHUB_OUTPUT\"\necho \"llvm=dep-llvm-amdgpu-${LLVM_COMMIT}\" >> \"$GITHUB_OUTPUT\"\n"
+    - name: Build LLVM/MLIR/LLD with AMDGPU
+      id: build-llvm
+      env:
+        SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
+        SCCACHE_SERVER_PORT: '4227'
+      shell: bash
+      run: "# Shallow fetch of the deps.txt llvm_project commit. The cmake\n# project lives at llvm/. AMDGPU stays enabled; only the source changed.\nSRC=\"${{ runner.workspace }}/llvm-project\"\ngit init\
+        \ \"$SRC\"\ngit -C \"$SRC\" remote add origin \"${{ steps.deps.outputs.url }}\"\ngit -C \"$SRC\" fetch --depth 1 origin \"${{ steps.deps.outputs.commit }}\"\ngit -C \"$SRC\" checkout FETCH_HEAD\n\
+        launcher=()\nif command -v sccache >/dev/null; then\n  launcher=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)\n  trap 'sccache --show-stats' EXIT\nfi\ncmake \"${launcher[@]}\"\
+        \ -G Ninja -S \"$SRC/llvm\" -B \"${{ runner.workspace }}/build-llvm\" \\\n  -DCMAKE_BUILD_TYPE=Release \\\n  -DLLVM_ENABLE_PROJECTS=\"clang;mlir;lld\" \\\n  -DLLVM_TARGETS_TO_BUILD=\"X86;AMDGPU\"\
+        \ \\\n  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \\\n  -DCMAKE_INSTALL_PREFIX=\"${{ runner.workspace }}/llvm-install\" \\\n  -DLLVM_ENABLE_RTTI=ON \\\n  -DLLVM_ENABLE_ZLIB=OFF \\\n  -DLLVM_ENABLE_ZSTD=OFF\
+        \ \\\n  -DLLVM_INCLUDE_TESTS=OFF \\\n  -DLLVM_INCLUDE_EXAMPLES=OFF \\\n  -DLLVM_INCLUDE_BENCHMARKS=OFF \\\n  -DLLVM_BUILD_TOOLS=ON \\\n  -DLLVM_INSTALL_UTILS=ON\ncmake --build \"${{ runner.workspace\
+        \ }}/build-llvm\" --target install\n"
+    - name: Save measured objects
+      uses: actions/cache/save@v4
+      with:
+        key: win-rmt-size-${{ github.run_id }}-llvm-1G
+        path: ${{ runner.workspace }}/sccache-llvm
+  llvm_1G_warm:
+    runs-on: windows-2022
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx1170
+      SCCACHE_CACHE_SIZE: 1G
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: '2875'
+      AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+      AMDGPU_PR_PATCHES: ''
+    steps:
+    - name: Checkout
+      id: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Setup MSVC environment
+      id: msvc
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Restore measured objects
+      uses: actions/cache/restore@v4
+      with:
+        key: win-rmt-size-${{ github.run_id }}-llvm-1G
+        path: ${{ runner.workspace }}/sccache-llvm
+        fail-on-cache-miss: true
+    - name: Select object directory
+      shell: bash
+      run: echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-llvm" >> "$GITHUB_ENV"
+    - name: Setup sccache
+      id: sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Resolve LLVM commit
+      id: deps
+      shell: bash
+      run: "set -euo pipefail\nDEPS_HASH=$(git rev-parse --short=12 HEAD:cmake/deps.txt)\nEP_REF=\"${{ env.AMDGPU_EP_REF }}\"\nAMDPR_KEY=\"${{ env.AMDGPU_PR_PATCHES }}\"\nAMDPR_KEY=\"${AMDPR_KEY// /-}\"\
+        \nLINE=$(grep -E '^llvm_project;' cmake/deps.txt)\nLLVM_URL=$(echo \"$LINE\" | cut -d';' -f2)\nLLVM_REF=$(echo \"$LINE\" | cut -d';' -f3)\nLLVM_COMMIT=\"$LLVM_REF\"\nif ! [[ \"$LLVM_COMMIT\" =~\
+        \ ^[0-9a-f]{40}$ ]]; then\n  echo \"ERROR: deps.txt llvm_project must pin a full commit, got '$LLVM_REF'\" >&2\n  exit 1\nfi\necho \"url=$LLVM_URL\" >> \"$GITHUB_OUTPUT\"\necho \"ref=$LLVM_REF\"\
+        \ >> \"$GITHUB_OUTPUT\"\necho \"commit=$LLVM_COMMIT\" >> \"$GITHUB_OUTPUT\"\necho \"llvm=dep-llvm-amdgpu-${LLVM_COMMIT}\" >> \"$GITHUB_OUTPUT\"\n"
+    - name: Build LLVM/MLIR/LLD with AMDGPU
+      id: build-llvm
+      env:
+        SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
+        SCCACHE_SERVER_PORT: '4227'
+      shell: bash
+      run: "# Shallow fetch of the deps.txt llvm_project commit. The cmake\n# project lives at llvm/. AMDGPU stays enabled; only the source changed.\nSRC=\"${{ runner.workspace }}/llvm-project\"\ngit init\
+        \ \"$SRC\"\ngit -C \"$SRC\" remote add origin \"${{ steps.deps.outputs.url }}\"\ngit -C \"$SRC\" fetch --depth 1 origin \"${{ steps.deps.outputs.commit }}\"\ngit -C \"$SRC\" checkout FETCH_HEAD\n\
+        launcher=()\nif command -v sccache >/dev/null; then\n  launcher=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)\n  trap 'sccache --show-stats' EXIT\nfi\ncmake \"${launcher[@]}\"\
+        \ -G Ninja -S \"$SRC/llvm\" -B \"${{ runner.workspace }}/build-llvm\" \\\n  -DCMAKE_BUILD_TYPE=Release \\\n  -DLLVM_ENABLE_PROJECTS=\"clang;mlir;lld\" \\\n  -DLLVM_TARGETS_TO_BUILD=\"X86;AMDGPU\"\
+        \ \\\n  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \\\n  -DCMAKE_INSTALL_PREFIX=\"${{ runner.workspace }}/llvm-install\" \\\n  -DLLVM_ENABLE_RTTI=ON \\\n  -DLLVM_ENABLE_ZLIB=OFF \\\n  -DLLVM_ENABLE_ZSTD=OFF\
+        \ \\\n  -DLLVM_INCLUDE_TESTS=OFF \\\n  -DLLVM_INCLUDE_EXAMPLES=OFF \\\n  -DLLVM_INCLUDE_BENCHMARKS=OFF \\\n  -DLLVM_BUILD_TOOLS=ON \\\n  -DLLVM_INSTALL_UTILS=ON\ncmake --build \"${{ runner.workspace\
+        \ }}/build-llvm\" --target install\n"
+    needs:
+    - llvm_1G_cold
+  ep_1G_cold:
+    runs-on: windows-2022
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx1170
+      SCCACHE_CACHE_SIZE: 1G
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: '2875'
+      AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+      AMDGPU_PR_PATCHES: ''
+    steps:
+    - name: Checkout
+      id: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Setup MSVC environment
+      id: msvc
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Setup Python 3.14
+      id: setup-python
+      uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+      with:
+        python-version: '3.14'
+    - name: Install pip dependencies
+      id: pip
+      run: pip install lit requests
+    - uses: actions/download-artifact@v4
+      with:
+        name: dep-ort-1.31.0-ortpr-
+        path: ${{ runner.workspace }}/ort-install
+    - uses: actions/download-artifact@v4
+      with:
+        name: windows-rmt-llvm-prefix
+        path: ${{ runner.workspace }}/llvm-install
+    - name: Select object directory
+      shell: bash
+      run: echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+    - name: Setup sccache
+      id: sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Build hip-ep
+      id: build
+      shell: bash
+      run: "sccache --zero-stats\ntrap 'sccache --show-stats' EXIT\npython build.py \\\n  --config Release \\\n  --cmake_generator Ninja \\\n  --hip_arch \"${{ env.HIP_ARCHITECTURES }}\" \\\n  --cmake_prefix_path\
+        \ \"${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install\" \\\n  --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \\\n  --cmake_extra_defines ENABLE_ROCMLIRTRITON=ON\n"
+    - name: Save measured objects
+      uses: actions/cache/save@v4
+      with:
+        key: win-rmt-size-${{ github.run_id }}-ep-1G
+        path: ${{ runner.workspace }}/sccache-dir
+    needs:
+    - ort
+    - llvm_200M_cold
+  ep_1G_warm:
+    runs-on: windows-2022
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx1170
+      SCCACHE_CACHE_SIZE: 1G
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: '2875'
+      AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+      AMDGPU_PR_PATCHES: ''
+    steps:
+    - name: Checkout
+      id: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
+    - name: Setup MSVC environment
+      id: msvc
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Setup Python 3.14
+      id: setup-python
+      uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+      with:
+        python-version: '3.14'
+    - name: Install pip dependencies
+      id: pip
+      run: pip install lit requests
+    - uses: actions/download-artifact@v4
+      with:
+        name: dep-ort-1.31.0-ortpr-
+        path: ${{ runner.workspace }}/ort-install
+    - uses: actions/download-artifact@v4
+      with:
+        name: windows-rmt-llvm-prefix
+        path: ${{ runner.workspace }}/llvm-install
+    - name: Restore measured objects
+      uses: actions/cache/restore@v4
+      with:
+        key: win-rmt-size-${{ github.run_id }}-ep-1G
+        path: ${{ runner.workspace }}/sccache-dir
+        fail-on-cache-miss: true
+    - name: Select object directory
+      shell: bash
+      run: echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+    - name: Setup sccache
+      id: sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Build hip-ep
+      id: build
+      shell: bash
+      run: "sccache --zero-stats\ntrap 'sccache --show-stats' EXIT\npython build.py \\\n  --config Release \\\n  --cmake_generator Ninja \\\n  --hip_arch \"${{ env.HIP_ARCHITECTURES }}\" \\\n  --cmake_prefix_path\
+        \ \"${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install\" \\\n  --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \\\n  --cmake_extra_defines ENABLE_ROCMLIRTRITON=ON\n"
+    needs:
+    - ort
+    - llvm_200M_cold
+    - ep_1G_cold
