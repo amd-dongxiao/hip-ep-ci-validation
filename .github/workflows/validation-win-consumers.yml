@@ -62,8 +62,8 @@ jobs:
       name: Download exact slim LLVM artifact
       with:
         github-token: ${{ github.token }}
-        run-id: '46614769621'
-        artifact-ids: '1'
+        run-id: '46791420636'
+        artifact-ids: '15575939645'
         merge-multiple: true
         path: ${{ runner.temp }}/slim
     - &id002
@@ -71,13 +71,15 @@ jobs:
       shell: bash
       run: 'set -euo pipefail
 
-        prefix="$(dirname "$GITHUB_WORKSPACE")/llvm-install"
+        prefix="$(dirname "$(cygpath -u "$GITHUB_WORKSPACE")")/llvm-install"
 
         test ! -e "$prefix"
 
-        mkdir "$prefix"
+        mkdir -p "$prefix"
 
-        tar -xzf "$RUNNER_TEMP/slim/llvm-slim.tgz" -C "$prefix"
+        tar -xzf "$(cygpath -u "$RUNNER_TEMP")/slim/llvm-slim.tgz" -C "$prefix"
+
+        "$prefix/bin/llvm-config.exe" --targets-built
 
         '
     - name: Prepare sccache local cache
