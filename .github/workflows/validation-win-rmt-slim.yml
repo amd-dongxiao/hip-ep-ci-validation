@@ -2,21 +2,9 @@ name: Validate Windows RMT slim LLVM
 permissions:
   contents: read
 jobs:
-  build_required:
-    uses: ./.github/workflows/build-required.yml
-  prebuild:
-    needs: build_required
-    if: needs.build_required.outputs.run == 'true'
-    uses: ./.github/workflows/windows-deps.yml
-  build:
-    needs:
-    - prebuild
-    - slim
+  slim:
     runs-on: windows-2022
-    concurrency:
-      group: windows-rmt-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    env: &id001
+    env:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
       HIP_ARCHITECTURES: gfx11-generic;gfx1170
       SCCACHE_CACHE_SIZE: 200M
@@ -36,63 +24,124 @@ jobs:
         show-progress: false
     - name: Resolve LLVM commit
       id: deps
-      if: ${{ !contains(steps.*.outcome, 'failure') }}
       shell: bash
-      run: "set -euo pipefail\nDEPS_HASH=$(git rev-parse --short=12 HEAD:cmake/deps.txt)\nEP_REF=\"${{ env.AMDGPU_EP_REF }}\"\nAMDPR_KEY=\"${{ env.AMDGPU_PR_PATCHES }}\"\nAMDPR_KEY=\"${AMDPR_KEY// /-}\"\
-        \nLINE=$(grep -E '^llvm_project;' cmake/deps.txt)\nLLVM_URL=$(echo \"$LINE\" | cut -d';' -f2)\nLLVM_REF=$(echo \"$LINE\" | cut -d';' -f3)\nLLVM_COMMIT=\"$LLVM_REF\"\nif ! [[ \"$LLVM_COMMIT\" =~\
-        \ ^[0-9a-f]{40}$ ]]; then\n  echo \"ERROR: deps.txt llvm_project must pin a full commit, got '$LLVM_REF'\" >&2\n  exit 1\nfi\necho \"url=$LLVM_URL\" >> \"$GITHUB_OUTPUT\"\necho \"ref=$LLVM_REF\"\
-        \ >> \"$GITHUB_OUTPUT\"\necho \"commit=$LLVM_COMMIT\" >> \"$GITHUB_OUTPUT\"\necho \"llvm=dep-llvm-amdgpu-${LLVM_COMMIT}\" >> \"$GITHUB_OUTPUT\"\n# Keys from this run's prebuild. Recompute only if\
-        \ an output is empty.\nORT_KEY=\"${{ needs.prebuild.outputs.ort_cache_key }}\"\nAMD_KEY=\"${{ needs.prebuild.outputs.amdgpu_cache_key }}\"\nOGA_KEY=\"${{ needs.prebuild.outputs.oga_cache_key }}\"\
-        \nif [ -z \"$ORT_KEY\" ]; then\n  ORT_KEY=\"dep-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}\"\nfi\nif [ -z \"$AMD_KEY\" ]; then\n  AMD_KEY=\"windows-amdgpu-${EP_REF:0:7}-amdpr${AMDPR_KEY}-deps${DEPS_HASH}-ort${{\
-        \ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}\"\nfi\nif [ -z \"$OGA_KEY\" ]; then\n  OGA_KEY=\"windows-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION\
-        \ }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}\"\nfi\necho \"ort=$ORT_KEY\" >> \"$GITHUB_OUTPUT\"\necho \"amdgpu=$AMD_KEY\" >> \"$GITHUB_OUTPUT\"\necho \"oga=$OGA_KEY\" >> \"$GITHUB_OUTPUT\"\n"
-    - name: Restore ort-install
-      id: restore-ort
-      if: ${{ !contains(steps.*.outcome, 'failure') }}
-      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
+      run: "set -euo pipefail\nDEPS_HASH=$(git rev-parse --short=12 HEAD:cmake/deps.txt)\nEP_REF=\"${{ env.AMDGPU_EP_REF }}\"\nAMDPR_KEY=\"${{ env.AMDGPU_PR_PATCHES }}\"\nAMDPR_KEY=\"\
+        ${AMDPR_KEY// /-}\"\nLINE=$(grep -E '^llvm_project;' cmake/deps.txt)\nLLVM_URL=$(echo \"$LINE\" | cut -d';' -f2)\nLLVM_REF=$(echo \"$LINE\" | cut -d';' -f3)\nLLVM_COMMIT=\"$LLVM_REF\"\
+        \nif ! [[ \"$LLVM_COMMIT\" =~ ^[0-9a-f]{40}$ ]]; then\n  echo \"ERROR: deps.txt llvm_project must pin a full commit, got '$LLVM_REF'\" >&2\n  exit 1\nfi\necho \"url=$LLVM_URL\"\
+        \ >> \"$GITHUB_OUTPUT\"\necho \"ref=$LLVM_REF\" >> \"$GITHUB_OUTPUT\"\necho \"commit=$LLVM_COMMIT\" >> \"$GITHUB_OUTPUT\"\necho \"llvm=dep-llvm-amdgpu-${LLVM_COMMIT}\" >> \"\
+        $GITHUB_OUTPUT\"\n"
+    - name: Setup MSVC environment
+      id: msvc-llvm
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Prepare sccache local cache
+      id: sccache-env
+      shell: bash
+      run: 'echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
+
+        echo "SCCACHE_KEY_DATE=$(date -u +''%Y%m%d'')" >> $GITHUB_ENV
+
+        '
+    - name: Setup sccache
+      id: sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Build LLVM/MLIR/LLD with AMDGPU
+      id: build-llvm
+      env:
+        SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
+        SCCACHE_SERVER_PORT: '4227'
+      shell: bash
+      run: "# Shallow fetch of the deps.txt llvm_project commit. The cmake\n# project lives at llvm/. AMDGPU stays enabled; only the source changed.\nSRC=\"${{ runner.workspace }}/llvm-project\"\
+        \ngit init \"$SRC\"\ngit -C \"$SRC\" remote add origin \"${{ steps.deps.outputs.url }}\"\ngit -C \"$SRC\" fetch --depth 1 origin \"${{ steps.deps.outputs.commit }}\"\ngit -C\
+        \ \"$SRC\" checkout FETCH_HEAD\nlauncher=()\nif command -v sccache >/dev/null; then\n  launcher=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)\n\
+        \  trap 'sccache --show-stats' EXIT\nfi\ncmake \"${launcher[@]}\" -G Ninja -S \"$SRC/llvm\" -B \"${{ runner.workspace }}/build-llvm\" \\\n  -DCMAKE_BUILD_TYPE=Release \\\n  -DLLVM_ENABLE_PROJECTS=\"\
+        clang;mlir;lld\" \\\n  -DLLVM_TARGETS_TO_BUILD=\"X86;AMDGPU\" \\\n  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \\\n  -DCMAKE_INSTALL_PREFIX=\"${{ runner.workspace }}/llvm-install\"\
+        \ \\\n  -DLLVM_ENABLE_RTTI=ON \\\n  -DLLVM_ENABLE_ZLIB=OFF \\\n  -DLLVM_ENABLE_ZSTD=OFF \\\n  -DLLVM_INCLUDE_TESTS=OFF \\\n  -DLLVM_INCLUDE_EXAMPLES=OFF \\\n  -DLLVM_INCLUDE_BENCHMARKS=OFF\
+        \ \\\n  -DLLVM_BUILD_TOOLS=ON \\\n  -DLLVM_DISTRIBUTION_COMPONENTS=\"clang;clang-resource-headers;llvm-link;llvm-config;llvm-tblgen;mlir-tblgen;mlir-pdll;mlir-linalg-ods-yaml-gen;mlir-opt;FileCheck;not;count;split-file;llvm-headers;llvm-libraries;cmake-exports;mlir-headers;mlir-libraries;mlir-cmake-exports;lld-headers;lld-libraries;lld-cmake-exports;lld;mlir-translate;llc;opt\"\
+        \ \\\n            -DLLVM_INSTALL_UTILS=ON\ncmake --build \"${{ runner.workspace }}/build-llvm\" --target install-distribution\n"
+    - name: Verify and pack clean LLVM prefix
+      shell: bash
+      run: 'set -euo pipefail
+
+        prefix="$(dirname "$GITHUB_WORKSPACE")/llvm-install"
+
+        "$prefix/bin/llvm-config.exe" --targets-built | tee targets.txt
+
+        grep -w X86 targets.txt
+
+        grep -w AMDGPU targets.txt
+
+        for tool in mlir-translate llc opt; do "$prefix/bin/$tool.exe" --version; done
+
+        tar -czf "$(cygpath -u "$RUNNER_TEMP")/llvm-slim.tgz" -C "$prefix" .
+
+        wc -c "$(cygpath -u "$RUNNER_TEMP")/llvm-slim.tgz"
+
+        '
+    - uses: actions/upload-artifact@v4
       with:
-        path: ${{ runner.workspace }}/ort-install
-        key: ${{ steps.deps.outputs.ort }}
+        name: windows-rmt-slim-llvm
+        path: ${{ runner.temp }}/llvm-slim.tgz
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 3
+  rmt:
+    runs-on: windows-2022
+    concurrency:
+      group: windows-rmt-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx1170
+      SCCACHE_CACHE_SIZE: 200M
+      ONNXRUNTIME_VERSION: 1.31.0
+      ONNXRUNTIME_PR_PATCHES: ''
+      OGA_VERSION: 0.19.0
+      OGA_PR_PATCHES: '2875'
+      AMDGPU_EP_REF: f3dccce2a142567da050da1032617fb39db4086a
+      AMDGPU_PR_PATCHES: ''
+    steps:
+    - name: Checkout
+      id: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 1
+        show-progress: false
     - name: Download ort-install
-      id: download-ort
-      if: ${{ !contains(steps.*.outcome, 'failure') && steps.restore-ort.outputs.cache-hit != 'true' }}
       uses: actions/download-artifact@v4
       with:
-        name: ${{ steps.deps.outputs.ort }}
+        artifact-ids: '15465694021'
+        run-id: '46608107360'
+        github-token: ${{ github.token }}
+        repository: ROCm/hip-ep
         path: ${{ runner.workspace }}/ort-install
-    - name: Restore amdgpu-artifacts
-      id: restore-amdgpu
-      if: ${{ !contains(steps.*.outcome, 'failure') }}
-      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
-      with:
-        path: ${{ runner.workspace }}/amdgpu-artifacts
-        key: ${{ steps.deps.outputs.amdgpu }}
+        merge-multiple: true
     - name: Download amdgpu-artifacts
-      id: download-amdgpu
-      if: ${{ !contains(steps.*.outcome, 'failure') && steps.restore-amdgpu.outputs.cache-hit != 'true' }}
       uses: actions/download-artifact@v4
       with:
-        name: ${{ steps.deps.outputs.amdgpu }}
+        artifact-ids: '15467017164'
+        run-id: '46608107360'
+        github-token: ${{ github.token }}
+        repository: ROCm/hip-ep
         path: ${{ runner.workspace }}/amdgpu-artifacts
-    - name: Restore oga-artifacts
-      id: restore-oga
-      if: ${{ !contains(steps.*.outcome, 'failure') }}
-      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
-      with:
-        path: ${{ runner.workspace }}/oga-artifacts
-        key: ${{ steps.deps.outputs.oga }}
+        merge-multiple: true
     - name: Download oga-artifacts
-      id: download-oga
-      if: ${{ !contains(steps.*.outcome, 'failure') && steps.restore-oga.outputs.cache-hit != 'true' }}
       uses: actions/download-artifact@v4
       with:
-        name: ${{ steps.deps.outputs.oga }}
+        artifact-ids: '15467351548'
+        run-id: '46608107360'
+        github-token: ${{ github.token }}
+        repository: ROCm/hip-ep
         path: ${{ runner.workspace }}/oga-artifacts
-    - uses: actions/download-artifact@v4
+        merge-multiple: true
+    - &id001
+      uses: actions/download-artifact@v4
+      name: Download exact slim LLVM artifact
       with:
         name: windows-rmt-slim-llvm
         path: ${{ runner.temp }}/slim
-    - name: Install only the slim LLVM prefix
+    - &id002
+      name: Install only the slim LLVM prefix
       shell: bash
       run: 'set -euo pipefail
 
@@ -102,11 +151,10 @@ jobs:
 
         mkdir "$prefix"
 
-        tar -xzf "$RUNNER_TEMP/slim/llvm-slim.tgz" -C "$prefix"
+        tar -xzf "$(cygpath -u "$RUNNER_TEMP")/slim/llvm-slim.tgz" -C "$prefix"
 
         '
-    - &id002
-      name: Prepare sccache local cache
+    - name: Prepare sccache local cache
       id: sccache-env
       shell: bash
       run: 'echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
@@ -114,8 +162,7 @@ jobs:
         echo "SCCACHE_KEY_DATE=$(date -u +''%Y%m%d'')" >> $GITHUB_ENV
 
         '
-    - &id003
-      name: Setup sccache
+    - name: Setup sccache
       id: sccache
       uses: mozilla-actions/sccache-action@v0.0.9
     - name: Setup Python 3.14
@@ -147,48 +194,52 @@ jobs:
       id: build
       if: ${{ !contains(steps.*.outcome, 'failure') }}
       shell: bash
-      run: "python build.py \\\n  --config Release \\\n  --cmake_generator Ninja \\\n  --hip_arch \"${{ env.HIP_ARCHITECTURES }}\" \\\n  --cmake_prefix_path \"${{ runner.workspace }}/ort-install;${{ runner.workspace\
-        \ }}/llvm-install\" \\\n  --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \\\n  --cmake_extra_defines ENABLE_ROCMLIRTRITON=ON\n"
+      run: "python build.py \\\n  --config Release \\\n  --cmake_generator Ninja \\\n  --hip_arch \"${{ env.HIP_ARCHITECTURES }}\" \\\n  --cmake_prefix_path \"${{ runner.workspace }}/ort-install;${{\
+        \ runner.workspace }}/llvm-install\" \\\n  --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \\\n  --cmake_extra_defines ENABLE_ROCMLIRTRITON=ON\n"
     - name: Stage GPU test package
       id: stage
       if: ${{ !contains(steps.*.outcome, 'failure') }}
       shell: bash
-      run: "mkdir -p staging/bin staging/lib\n\n# onnxruntime_perf_test.exe + onnxruntime.dll \u2013 from ort-install\nPREBUILT=\"${{ runner.workspace }}/ort-install\"\nPERF_TEST=$(find \"$PREBUILT\" -name\
-        \ \"onnxruntime_perf_test.exe\" -type f | head -1)\nif [ -z \"$PERF_TEST\" ]; then\n  echo \"ERROR: onnxruntime_perf_test.exe not found in $PREBUILT\"\n  exit 1\nfi\ncp \"$PERF_TEST\" staging/bin/\n\
-        \n# ORT DLLs + DirectML.dll \u2013 from the install prefix\ncp \"$PREBUILT/bin/onnxruntime.dll\" staging/bin/\ncp \"$PREBUILT/bin/onnxruntime_providers_shared.dll\" staging/bin/\ncp \"$PREBUILT/bin/DirectML.dll\"\
-        \ staging/bin/\n\n# MorphiZen EP DLL + per-arch custom_kernels_gfx<arch>.dll + other\n# install DLLs/EXEs (kernel DLL must sit next to the EP DLL so\n# LlvmIrJit's GetModuleFileName-anchored Load\
-        \ finds it).\ncp \"${{ runner.workspace }}/install/bin/\"*.dll staging/bin/ 2>/dev/null || true\ncp \"${{ runner.workspace }}/install/bin/\"*.exe staging/bin/ 2>/dev/null || true\n\ncp \"${{ runner.workspace\
-        \ }}/amdgpu-artifacts/bin/\"* staging/bin/\n\n# Smoke: every per-arch kernel DLL must be present in staging/bin/\n# (LlvmIrJit dlopens custom_kernels_<gcnArchName>.dll at runtime).\n# Failure here\
-        \ means the install rule in lib/Runtime/Kernels/CMakeLists.txt\n# regressed or HIP_ARCHITECTURES was trimmed.\nIFS=';' read -ra HIP_ARCHS <<< \"${{ env.HIP_ARCHITECTURES }}\"\nfor arch in \"${HIP_ARCHS[@]}\"\
-        ; do\n  KERNEL_DLL=\"staging/bin/custom_kernels_${arch}.dll\"\n  if [ ! -f \"$KERNEL_DLL\" ]; then\n    echo \"ERROR: $KERNEL_DLL missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES\
-        \ }})\"\n    ls -1 \"${{ runner.workspace }}/install/bin/\" || true\n    exit 1\n  fi\n  echo \"OK: $(basename \"$KERNEL_DLL\") present\"\ndone\n\n# Standalone kernel unit tests (BUILD_HIP_KERNEL_UNIT_TESTS,\
-        \ on by default).\n# hipdnn-kernel-ut.exe already came with install/bin/*.exe; its leaves\n# live in install/bin/kernel-tests/<arch>/. Staged so a GPU job can run\n# the controller from bin/; this\
-        \ workflow does not run them.\nif [ ! -f staging/bin/hipdnn-kernel-ut.exe ]; then\n  echo \"ERROR: hipdnn-kernel-ut.exe missing from install/bin/\"\n  exit 1\nfi\ncp -a \"${{ runner.workspace }}/install/bin/kernel-tests\"\
-        \ staging/bin/\nfor arch in \"${HIP_ARCHS[@]}\"; do\n  n=$(ls staging/bin/kernel-tests/\"$arch\"/hipdnn-kernel-ut-*.exe 2>/dev/null | wc -l)\n  if [ \"$n\" -eq 0 ]; then\n    echo \"ERROR: no kernel\
-        \ unit-test executables in kernel-tests/$arch/\"\n    exit 1\n  fi\n  echo \"OK: kernel-tests/$arch has $n kernel unit-test executables\"\ndone\n\n# Import libraries that get bundled into the MorphiZen\
-        \ JIT-linker\n# path. Kept as a glob so the set evolves with the install rules\n# without touching this workflow each time.\ncp \"${{ runner.workspace }}/install/lib/\"*.lib staging/lib/ 2>/dev/null\
-        \ || true\n\nTHEROCK_DIR=\"../build/$(basename \"$PWD\")/_therock\"\nfor pat in amdhip64_7.dll 'amd_comgr*.dll' \\\n           hipblaslt.dll libhipblaslt.dll tensilelite-host.dll 'hiprtc*.dll';\
-        \ do\n  cp $THEROCK_DIR/bin/$pat staging/bin/ 2>/dev/null || true\ndone\ncp -r \"$THEROCK_DIR/bin/hipblaslt\" staging/bin/ 2>/dev/null || true\nfor pat in 'amdhip64*.lib' hipblaslt.lib libhipblaslt.dll.a;\
+      run: "mkdir -p staging/bin staging/lib\n\n# onnxruntime_perf_test.exe + onnxruntime.dll \u2013 from ort-install\nPREBUILT=\"${{ runner.workspace }}/ort-install\"\nPERF_TEST=$(find\
+        \ \"$PREBUILT\" -name \"onnxruntime_perf_test.exe\" -type f | head -1)\nif [ -z \"$PERF_TEST\" ]; then\n  echo \"ERROR: onnxruntime_perf_test.exe not found in $PREBUILT\"\n \
+        \ exit 1\nfi\ncp \"$PERF_TEST\" staging/bin/\n\n# ORT DLLs + DirectML.dll \u2013 from the install prefix\ncp \"$PREBUILT/bin/onnxruntime.dll\" staging/bin/\ncp \"$PREBUILT/bin/onnxruntime_providers_shared.dll\"\
+        \ staging/bin/\ncp \"$PREBUILT/bin/DirectML.dll\" staging/bin/\n\n# MorphiZen EP DLL + per-arch custom_kernels_gfx<arch>.dll + other\n# install DLLs/EXEs (kernel DLL must sit\
+        \ next to the EP DLL so\n# LlvmIrJit's GetModuleFileName-anchored Load finds it).\ncp \"${{ runner.workspace }}/install/bin/\"*.dll staging/bin/ 2>/dev/null || true\ncp \"${{\
+        \ runner.workspace }}/install/bin/\"*.exe staging/bin/ 2>/dev/null || true\n\ncp \"${{ runner.workspace }}/amdgpu-artifacts/bin/\"* staging/bin/\n\n# Smoke: every per-arch kernel\
+        \ DLL must be present in staging/bin/\n# (LlvmIrJit dlopens custom_kernels_<gcnArchName>.dll at runtime).\n# Failure here means the install rule in lib/Runtime/Kernels/CMakeLists.txt\n\
+        # regressed or HIP_ARCHITECTURES was trimmed.\nIFS=';' read -ra HIP_ARCHS <<< \"${{ env.HIP_ARCHITECTURES }}\"\nfor arch in \"${HIP_ARCHS[@]}\"; do\n  KERNEL_DLL=\"staging/bin/custom_kernels_${arch}.dll\"\
+        \n  if [ ! -f \"$KERNEL_DLL\" ]; then\n    echo \"ERROR: $KERNEL_DLL missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES }})\"\n    ls -1 \"${{ runner.workspace\
+        \ }}/install/bin/\" || true\n    exit 1\n  fi\n  echo \"OK: $(basename \"$KERNEL_DLL\") present\"\ndone\n\n# Standalone kernel unit tests (BUILD_HIP_KERNEL_UNIT_TESTS, on by\
+        \ default).\n# hipdnn-kernel-ut.exe already came with install/bin/*.exe; its leaves\n# live in install/bin/kernel-tests/<arch>/. Staged so a GPU job can run\n# the controller\
+        \ from bin/; this workflow does not run them.\nif [ ! -f staging/bin/hipdnn-kernel-ut.exe ]; then\n  echo \"ERROR: hipdnn-kernel-ut.exe missing from install/bin/\"\n  exit 1\n\
+        fi\ncp -a \"${{ runner.workspace }}/install/bin/kernel-tests\" staging/bin/\nfor arch in \"${HIP_ARCHS[@]}\"; do\n  n=$(ls staging/bin/kernel-tests/\"$arch\"/hipdnn-kernel-ut-*.exe\
+        \ 2>/dev/null | wc -l)\n  if [ \"$n\" -eq 0 ]; then\n    echo \"ERROR: no kernel unit-test executables in kernel-tests/$arch/\"\n    exit 1\n  fi\n  echo \"OK: kernel-tests/$arch\
+        \ has $n kernel unit-test executables\"\ndone\n\n# Import libraries that get bundled into the MorphiZen JIT-linker\n# path. Kept as a glob so the set evolves with the install\
+        \ rules\n# without touching this workflow each time.\ncp \"${{ runner.workspace }}/install/lib/\"*.lib staging/lib/ 2>/dev/null || true\n\nTHEROCK_DIR=\"../build/$(basename \"\
+        $PWD\")/_therock\"\nfor pat in amdhip64_7.dll 'amd_comgr*.dll' \\\n           hipblaslt.dll libhipblaslt.dll tensilelite-host.dll 'hiprtc*.dll'; do\n  cp $THEROCK_DIR/bin/$pat\
+        \ staging/bin/ 2>/dev/null || true\ndone\ncp -r \"$THEROCK_DIR/bin/hipblaslt\" staging/bin/ 2>/dev/null || true\nfor pat in 'amdhip64*.lib' hipblaslt.lib libhipblaslt.dll.a;\
         \ do\n  cp $THEROCK_DIR/lib/$pat staging/lib/ 2>/dev/null || true\ndone\n\n# MorphiZen EP config\ncp etc/morphizen_config.json staging/\n\n# ---------------------------------------------------------------\n\
-        # Package MSVC/WinSDK release CRT import libraries for lld-link.\n# The MorphiZen JIT compiler links against the release CRT (/MD),\n# so the GPU test machine does not need VS Build Tools installed.\n\
-        # ilammy/msvc-dev-cmd (already run above) sets VCToolsInstallDir,\n# WindowsSdkDir, and WindowsSDKVersion in the environment.\n# ---------------------------------------------------------------\n\
-        MSVC_LIB=\"$(cygpath -u \"$VCToolsInstallDir\")/lib/x64\"\nUCRT_LIB=\"$(cygpath -u \"$WindowsSdkDir\")/Lib/${WindowsSDKVersion}/ucrt/x64\"\nUM_LIB=\"$(cygpath -u \"$WindowsSdkDir\")/Lib/${WindowsSDKVersion}/um/x64\"\
-        \necho \"MSVC lib: $MSVC_LIB\"\necho \"UCRT lib: $UCRT_LIB\"\necho \"UM lib:   $UM_LIB\"\nfor lib in msvcrt.lib ucrt.lib vcruntime.lib oldnames.lib \\\n           libcpmt.lib libcmt.lib kernel32.lib\
-        \ user32.lib; do\n  src=$(find \"$MSVC_LIB\" \"$UCRT_LIB\" \"$UM_LIB\" \\\n          -maxdepth 1 -iname \"$lib\" 2>/dev/null | head -1)\n  if [ -n \"$src\" ]; then\n    cp \"$src\" staging/lib/\n\
-        \    echo \"  Packaged: $lib <- $src\"\n  else\n    echo \"  WARNING: $lib not found\"\n  fi\ndone\n\n# ---------------------------------------------------------------\n# OGA artifacts: model_benchmark.exe\
-        \ + onnxruntime-genai.dll, plus\n# model_mm.exe + benchmark_multimodal.py for the VL model tests.\n# ---------------------------------------------------------------\ncp \"${{ runner.workspace }}/oga-artifacts/model_benchmark.exe\"\
-        \ staging/bin/\ncp \"${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll\" staging/bin/\ncp \"${{ runner.workspace }}/oga-artifacts/model_mm.exe\" staging/bin/\ncp \"${{ runner.workspace\
-        \ }}/oga-artifacts/benchmark_multimodal.py\" staging/bin/\n\n# ---------------------------------------------------------------\n# Python wheels (ORT + OGA cp314) bundled into the artifact under\n\
-        # staging/wheels/. Both are cached inside ort-install / oga-artifacts,\n# so cache hits restore them without rebuilding ORT / OGA.\n# ---------------------------------------------------------------\n\
-        mkdir -p staging/wheels\nORT_WHEEL=$(find \"${{ runner.workspace }}/ort-install/wheels\" \\\n  -name \"onnxruntime_directml-*.whl\" -type f | head -1)\nOGA_WHEEL=$(find \"${{ runner.workspace }}/oga-artifacts\"\
-        \ \\\n  -name \"onnxruntime_genai_directml-*.whl\" -type f | head -1)\nif [ -z \"$ORT_WHEEL\" ] || [ -z \"$OGA_WHEEL\" ]; then\n  echo \"ERROR: cp314 wheel(s) missing from cache\"\n  echo \"  ORT:\
-        \ $ORT_WHEEL\"\n  echo \"  OGA: $OGA_WHEEL\"\n  exit 1\nfi\ncp \"$ORT_WHEEL\" staging/wheels/\ncp \"$OGA_WHEEL\" staging/wheels/\n\necho \"=== Binary sizes ===\"\nls -lh staging/bin/hipgpu.dll staging/bin/custom_kernels*.dll\
-        \ 2>/dev/null || true\n\nmkdir -p dll-sizes\npython -c 'import glob,json,os; b=\"staging/bin\"; d={}; p=os.path.join(b,\"hipgpu.dll\"); d.update({\"hipgpu.dll\": os.path.getsize(p)} if os.path.isfile(p)\
-        \ else {}); d.update({os.path.basename(x): os.path.getsize(x) for x in sorted(glob.glob(os.path.join(b,\"custom_kernels*.dll\")))}); open(\"dll-sizes/dll-sizes.json\",\"w\",encoding=\"utf-8\",newline=\"\
-        \\n\").write(json.dumps(d,indent=2)+\"\\n\"); print(open(\"dll-sizes/dll-sizes.json\",encoding=\"utf-8\").read())'\n\n# Marker consumed by windows-gpu-test.yml. Absent means the native\n# smoke\
-        \ tests skip; present only when this build opted in.\nCACHE=\"../build/$(basename \"$PWD\")/CMakeCache.txt\"\nif grep -q '^HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS:BOOL=ON$' \"$CACHE\"; then\n  echo \"\
-        Native artifacts enabled; GPU native smoke tests will run\"\n  touch staging/native-artifacts.enabled\nelse\n  echo \"Native artifacts disabled; GPU native smoke tests will skip\"\nfi\n\necho \"\
-        === Staged package contents ===\"\nfind staging/ -type f | sort\n"
+        # Package MSVC/WinSDK release CRT import libraries for lld-link.\n# The MorphiZen JIT compiler links against the release CRT (/MD),\n# so the GPU test machine does not need VS\
+        \ Build Tools installed.\n# ilammy/msvc-dev-cmd (already run above) sets VCToolsInstallDir,\n# WindowsSdkDir, and WindowsSDKVersion in the environment.\n# ---------------------------------------------------------------\n\
+        MSVC_LIB=\"$(cygpath -u \"$VCToolsInstallDir\")/lib/x64\"\nUCRT_LIB=\"$(cygpath -u \"$WindowsSdkDir\")/Lib/${WindowsSDKVersion}/ucrt/x64\"\nUM_LIB=\"$(cygpath -u \"$WindowsSdkDir\"\
+        )/Lib/${WindowsSDKVersion}/um/x64\"\necho \"MSVC lib: $MSVC_LIB\"\necho \"UCRT lib: $UCRT_LIB\"\necho \"UM lib:   $UM_LIB\"\nfor lib in msvcrt.lib ucrt.lib vcruntime.lib oldnames.lib\
+        \ \\\n           libcpmt.lib libcmt.lib kernel32.lib user32.lib; do\n  src=$(find \"$MSVC_LIB\" \"$UCRT_LIB\" \"$UM_LIB\" \\\n          -maxdepth 1 -iname \"$lib\" 2>/dev/null\
+        \ | head -1)\n  if [ -n \"$src\" ]; then\n    cp \"$src\" staging/lib/\n    echo \"  Packaged: $lib <- $src\"\n  else\n    echo \"  WARNING: $lib not found\"\n  fi\ndone\n\n\
+        # ---------------------------------------------------------------\n# OGA artifacts: model_benchmark.exe + onnxruntime-genai.dll, plus\n# model_mm.exe + benchmark_multimodal.py\
+        \ for the VL model tests.\n# ---------------------------------------------------------------\ncp \"${{ runner.workspace }}/oga-artifacts/model_benchmark.exe\" staging/bin/\n\
+        cp \"${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll\" staging/bin/\ncp \"${{ runner.workspace }}/oga-artifacts/model_mm.exe\" staging/bin/\ncp \"${{ runner.workspace\
+        \ }}/oga-artifacts/benchmark_multimodal.py\" staging/bin/\n\n# ---------------------------------------------------------------\n# Python wheels (ORT + OGA cp314) bundled into\
+        \ the artifact under\n# staging/wheels/. Both are cached inside ort-install / oga-artifacts,\n# so cache hits restore them without rebuilding ORT / OGA.\n# ---------------------------------------------------------------\n\
+        mkdir -p staging/wheels\nORT_WHEEL=$(find \"${{ runner.workspace }}/ort-install/wheels\" \\\n  -name \"onnxruntime_directml-*.whl\" -type f | head -1)\nOGA_WHEEL=$(find \"${{\
+        \ runner.workspace }}/oga-artifacts\" \\\n  -name \"onnxruntime_genai_directml-*.whl\" -type f | head -1)\nif [ -z \"$ORT_WHEEL\" ] || [ -z \"$OGA_WHEEL\" ]; then\n  echo \"\
+        ERROR: cp314 wheel(s) missing from cache\"\n  echo \"  ORT: $ORT_WHEEL\"\n  echo \"  OGA: $OGA_WHEEL\"\n  exit 1\nfi\ncp \"$ORT_WHEEL\" staging/wheels/\ncp \"$OGA_WHEEL\" staging/wheels/\n\
+        \necho \"=== Binary sizes ===\"\nls -lh staging/bin/hipgpu.dll staging/bin/custom_kernels*.dll 2>/dev/null || true\n\nmkdir -p dll-sizes\npython -c 'import glob,json,os; b=\"\
+        staging/bin\"; d={}; p=os.path.join(b,\"hipgpu.dll\"); d.update({\"hipgpu.dll\": os.path.getsize(p)} if os.path.isfile(p) else {}); d.update({os.path.basename(x): os.path.getsize(x)\
+        \ for x in sorted(glob.glob(os.path.join(b,\"custom_kernels*.dll\")))}); open(\"dll-sizes/dll-sizes.json\",\"w\",encoding=\"utf-8\",newline=\"\\n\").write(json.dumps(d,indent=2)+\"\
+        \\n\"); print(open(\"dll-sizes/dll-sizes.json\",encoding=\"utf-8\").read())'\n\n# Marker consumed by windows-gpu-test.yml. Absent means the native\n# smoke tests skip; present\
+        \ only when this build opted in.\nCACHE=\"../build/$(basename \"$PWD\")/CMakeCache.txt\"\nif grep -q '^HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS:BOOL=ON$' \"$CACHE\"; then\n  echo \"\
+        Native artifacts enabled; GPU native smoke tests will run\"\n  touch staging/native-artifacts.enabled\nelse\n  echo \"Native artifacts disabled; GPU native smoke tests will skip\"\
+        \nfi\n\necho \"=== Staged package contents ===\"\nfind staging/ -type f | sort\n"
     - name: Upload GPU test package
       id: upload
       if: ${{ !contains(steps.*.outcome, 'failure') }}
@@ -203,68 +254,242 @@ jobs:
       with:
         path: ${{ runner.workspace }}/sccache-dir
         key: sccache-windows-rmt-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
-  slim:
+    needs: slim
+  real:
     runs-on: windows-2022
-    env: *id001
+    concurrency:
+      group: build-windows-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      HIP_ARCHITECTURES: gfx11-generic;gfx11-7-generic
+      SCCACHE_CACHE_SIZE: 200M
     steps:
     - name: Checkout
-      id: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
       with:
         submodules: false
         fetch-depth: 1
         show-progress: false
-    - name: Resolve LLVM commit
-      id: deps
-      shell: bash
-      run: "set -euo pipefail\nDEPS_HASH=$(git rev-parse --short=12 HEAD:cmake/deps.txt)\nEP_REF=\"${{ env.AMDGPU_EP_REF }}\"\nAMDPR_KEY=\"${{ env.AMDGPU_PR_PATCHES }}\"\nAMDPR_KEY=\"${AMDPR_KEY// /-}\"\
-        \nLINE=$(grep -E '^llvm_project;' cmake/deps.txt)\nLLVM_URL=$(echo \"$LINE\" | cut -d';' -f2)\nLLVM_REF=$(echo \"$LINE\" | cut -d';' -f3)\nLLVM_COMMIT=\"$LLVM_REF\"\nif ! [[ \"$LLVM_COMMIT\" =~\
-        \ ^[0-9a-f]{40}$ ]]; then\n  echo \"ERROR: deps.txt llvm_project must pin a full commit, got '$LLVM_REF'\" >&2\n  exit 1\nfi\necho \"url=$LLVM_URL\" >> \"$GITHUB_OUTPUT\"\necho \"ref=$LLVM_REF\"\
-        \ >> \"$GITHUB_OUTPUT\"\necho \"commit=$LLVM_COMMIT\" >> \"$GITHUB_OUTPUT\"\necho \"llvm=dep-llvm-amdgpu-${LLVM_COMMIT}\" >> \"$GITHUB_OUTPUT\"\n"
-    - name: Setup MSVC environment
-      id: msvc-llvm
-      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - *id001
     - *id002
-    - *id003
-    - name: Build LLVM/MLIR/LLD with AMDGPU
-      id: build-llvm
-      env:
-        SCCACHE_DIR: ${{ runner.workspace }}/sccache-llvm
-        SCCACHE_SERVER_PORT: '4227'
+    - name: Download ort-install
+      uses: actions/download-artifact@v4
+      with:
+        artifact-ids: '15465694021'
+        run-id: '46608107360'
+        github-token: ${{ github.token }}
+        repository: ROCm/hip-ep
+        path: ${{ runner.workspace }}/ort-install
+        merge-multiple: true
+    - name: Download amdgpu-artifacts
+      uses: actions/download-artifact@v4
+      with:
+        artifact-ids: '15467017164'
+        run-id: '46608107360'
+        github-token: ${{ github.token }}
+        repository: ROCm/hip-ep
+        path: ${{ runner.workspace }}/amdgpu-artifacts
+        merge-multiple: true
+    - name: Download oga-artifacts
+      uses: actions/download-artifact@v4
+      with:
+        artifact-ids: '15467351548'
+        run-id: '46608107360'
+        github-token: ${{ github.token }}
+        repository: ROCm/hip-ep
+        path: ${{ runner.workspace }}/oga-artifacts
+        merge-multiple: true
+    - name: Setup Python 3.14
+      uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+      with:
+        python-version: '3.14'
+    - name: Install pip dependencies
+      run: pip install lit requests
+    - name: Setup MSVC environment
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Prepare sccache local cache
       shell: bash
-      run: "# Shallow fetch of the deps.txt llvm_project commit. The cmake\n# project lives at llvm/. AMDGPU stays enabled; only the source changed.\nSRC=\"${{ runner.workspace }}/llvm-project\"\ngit init\
-        \ \"$SRC\"\ngit -C \"$SRC\" remote add origin \"${{ steps.deps.outputs.url }}\"\ngit -C \"$SRC\" fetch --depth 1 origin \"${{ steps.deps.outputs.commit }}\"\ngit -C \"$SRC\" checkout FETCH_HEAD\n\
-        launcher=()\nif command -v sccache >/dev/null; then\n  launcher=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)\n  trap 'sccache --show-stats' EXIT\nfi\ncmake \"${launcher[@]}\"\
-        \ -G Ninja -S \"$SRC/llvm\" -B \"${{ runner.workspace }}/build-llvm\" \\\n  -DCMAKE_BUILD_TYPE=Release \\\n  -DLLVM_ENABLE_PROJECTS=\"clang;mlir;lld\" \\\n  -DLLVM_TARGETS_TO_BUILD=\"X86;AMDGPU\"\
-        \ \\\n  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \\\n  -DCMAKE_INSTALL_PREFIX=\"${{ runner.workspace }}/llvm-install\" \\\n  -DLLVM_ENABLE_RTTI=ON \\\n  -DLLVM_ENABLE_ZLIB=OFF \\\n  -DLLVM_ENABLE_ZSTD=OFF\
-        \ \\\n  -DLLVM_INCLUDE_TESTS=OFF \\\n  -DLLVM_INCLUDE_EXAMPLES=OFF \\\n  -DLLVM_INCLUDE_BENCHMARKS=OFF \\\n  -DLLVM_BUILD_TOOLS=ON \\\n  -DLLVM_DISTRIBUTION_COMPONENTS=\"clang;clang-resource-headers;llvm-link;llvm-config;llvm-tblgen;mlir-tblgen;mlir-pdll;mlir-linalg-ods-yaml-gen;mlir-opt;FileCheck;not;count;split-file;llvm-headers;llvm-libraries;cmake-exports;mlir-headers;mlir-libraries;mlir-cmake-exports;lld-headers;lld-libraries;lld-cmake-exports;lld;mlir-translate;llc;opt\"\
-        \ \\\n            -DLLVM_INSTALL_UTILS=ON\ncmake --build \"${{ runner.workspace }}/build-llvm\" --target install-distribution\n"
-    - name: Verify and pack clean LLVM prefix
-      shell: bash
-      run: 'set -euo pipefail
+      run: 'echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
 
-        prefix="$(dirname "$GITHUB_WORKSPACE")/llvm-install"
-
-        "$prefix/bin/llvm-config.exe" --targets-built | tee targets.txt
-
-        grep -w X86 targets.txt
-
-        grep -w AMDGPU targets.txt
-
-        for tool in mlir-translate llc opt; do "$prefix/bin/$tool.exe" --version; done
-
-        tar -czf "$RUNNER_TEMP/llvm-slim.tgz" -C "$prefix" .
-
-        wc -c "$RUNNER_TEMP/llvm-slim.tgz"
+        echo "SCCACHE_KEY_DATE=$(date -u +''%Y%m%d'')" >> $GITHUB_ENV
 
         '
-    - uses: actions/upload-artifact@v4
+    - name: Restore sccache directory
+      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
       with:
-        name: windows-rmt-slim-llvm
-        path: ${{ runner.temp }}/llvm-slim.tgz
-        if-no-files-found: error
-        compression-level: 0
-        retention-days: 3
+        path: ${{ runner.workspace }}/sccache-dir
+        key: sccache-windows-real-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+        restore-keys: 'sccache-windows-real-${{ github.ref }}:
+
+          sccache-windows-real-refs/heads/${{ github.event.repository.default_branch }}:
+
+          '
+    - name: Setup sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Build hip-ep
+      shell: bash
+      run: "python build.py \\\n  --config Release \\\n  --cmake_generator Ninja \\\n  --hip_arch \"${{ env.HIP_ARCHITECTURES }}\" \\\n  --cmake_prefix_path \"${{ runner.workspace }}/ort-install;${{\
+        \ runner.workspace }}/llvm-install\" \\\n  --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON\n"
+    - name: Stage GPU test package
+      shell: bash
+      run: "mkdir -p staging/bin staging/lib\n\n# onnxruntime_perf_test.exe + onnxruntime.dll \u2013 from ort-install\nPREBUILT=\"${{ runner.workspace }}/ort-install\"\nPERF_TEST=$(find\
+        \ \"$PREBUILT\" -name \"onnxruntime_perf_test.exe\" -type f | head -1)\nif [ -z \"$PERF_TEST\" ]; then\n  echo \"ERROR: onnxruntime_perf_test.exe not found in $PREBUILT\"\n \
+        \ exit 1\nfi\ncp \"$PERF_TEST\" staging/bin/\n\n# ORT DLLs + DirectML.dll \u2013 from the install prefix\ncp \"$PREBUILT/bin/onnxruntime.dll\" staging/bin/\ncp \"$PREBUILT/bin/onnxruntime_providers_shared.dll\"\
+        \ staging/bin/\ncp \"$PREBUILT/bin/DirectML.dll\" staging/bin/\n\n# MorphiZen EP DLL + per-arch custom_kernels_gfx<arch>.dll + other\n# install DLLs/EXEs (kernel DLL must sit\
+        \ next to the EP DLL so\n# LlvmIrJit's GetModuleFileName-anchored Load finds it).\ncp \"${{ runner.workspace }}/install/bin/\"*.dll staging/bin/ 2>/dev/null || true\ncp \"${{\
+        \ runner.workspace }}/install/bin/\"*.exe staging/bin/ 2>/dev/null || true\n\ncp \"${{ runner.workspace }}/amdgpu-artifacts/bin/\"* staging/bin/\n\n# Smoke: every per-arch kernel\
+        \ DLL must be present in staging/bin/\n# (LlvmIrJit dlopens custom_kernels_<gcnArchName>.dll at runtime).\n# Failure here means the install rule in lib/Runtime/Kernels/CMakeLists.txt\n\
+        # regressed or HIP_ARCHITECTURES was trimmed.\nIFS=';' read -ra HIP_ARCHS <<< \"${{ env.HIP_ARCHITECTURES }}\"\nfor arch in \"${HIP_ARCHS[@]}\"; do\n  KERNEL_DLL=\"staging/bin/custom_kernels_${arch}.dll\"\
+        \n  if [ ! -f \"$KERNEL_DLL\" ]; then\n    echo \"ERROR: $KERNEL_DLL missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES }})\"\n    ls -1 \"${{ runner.workspace\
+        \ }}/install/bin/\" || true\n    exit 1\n  fi\n  echo \"OK: $(basename \"$KERNEL_DLL\") present\"\ndone\n\n# Standalone kernel unit tests (BUILD_HIP_KERNEL_UNIT_TESTS, on by\
+        \ default).\n# hipdnn-kernel-ut.exe already came with install/bin/*.exe; its leaves\n# live in install/bin/kernel-tests/<arch>/. Staged so a GPU job can run\n# the controller\
+        \ from bin/; this workflow does not run them.\nif [ ! -f staging/bin/hipdnn-kernel-ut.exe ]; then\n  echo \"ERROR: hipdnn-kernel-ut.exe missing from install/bin/\"\n  exit 1\n\
+        fi\ncp -a \"${{ runner.workspace }}/install/bin/kernel-tests\" staging/bin/\nfor arch in \"${HIP_ARCHS[@]}\"; do\n  n=$(ls staging/bin/kernel-tests/\"$arch\"/hipdnn-kernel-ut-*.exe\
+        \ 2>/dev/null | wc -l)\n  if [ \"$n\" -eq 0 ]; then\n    echo \"ERROR: no kernel unit-test executables in kernel-tests/$arch/\"\n    exit 1\n  fi\n  echo \"OK: kernel-tests/$arch\
+        \ has $n kernel unit-test executables\"\ndone\n\n# Import libraries that get bundled into the MorphiZen JIT-linker\n# path. Kept as a glob so the set evolves with the install\
+        \ rules\n# without touching this workflow each time.\ncp \"${{ runner.workspace }}/install/lib/\"*.lib staging/lib/ 2>/dev/null || true\n\nTHEROCK_DIR=\"../build/$(basename \"\
+        $PWD\")/_therock\"\nfor pat in amdhip64_7.dll 'amd_comgr*.dll' \\\n           hipblaslt.dll libhipblaslt.dll tensilelite-host.dll 'hiprtc*.dll'; do\n  cp $THEROCK_DIR/bin/$pat\
+        \ staging/bin/ 2>/dev/null || true\ndone\ncp -r \"$THEROCK_DIR/bin/hipblaslt\" staging/bin/ 2>/dev/null || true\nfor pat in 'amdhip64*.lib' hipblaslt.lib libhipblaslt.dll.a;\
+        \ do\n  cp $THEROCK_DIR/lib/$pat staging/lib/ 2>/dev/null || true\ndone\n\n# MorphiZen EP config\ncp etc/morphizen_config.json staging/\n\n# ---------------------------------------------------------------\n\
+        # Package MSVC/WinSDK release CRT import libraries for lld-link.\n# The MorphiZen JIT compiler links against the release CRT (/MD),\n# so the GPU test machine does not need VS\
+        \ Build Tools installed.\n# ilammy/msvc-dev-cmd (already run above) sets VCToolsInstallDir,\n# WindowsSdkDir, and WindowsSDKVersion in the environment.\n# ---------------------------------------------------------------\n\
+        MSVC_LIB=\"$(cygpath -u \"$VCToolsInstallDir\")/lib/x64\"\nUCRT_LIB=\"$(cygpath -u \"$WindowsSdkDir\")/Lib/${WindowsSDKVersion}/ucrt/x64\"\nUM_LIB=\"$(cygpath -u \"$WindowsSdkDir\"\
+        )/Lib/${WindowsSDKVersion}/um/x64\"\necho \"MSVC lib: $MSVC_LIB\"\necho \"UCRT lib: $UCRT_LIB\"\necho \"UM lib:   $UM_LIB\"\nfor lib in msvcrt.lib ucrt.lib vcruntime.lib oldnames.lib\
+        \ \\\n           libcpmt.lib libcmt.lib kernel32.lib user32.lib; do\n  src=$(find \"$MSVC_LIB\" \"$UCRT_LIB\" \"$UM_LIB\" \\\n          -maxdepth 1 -iname \"$lib\" 2>/dev/null\
+        \ | head -1)\n  if [ -n \"$src\" ]; then\n    cp \"$src\" staging/lib/\n    echo \"  Packaged: $lib <- $src\"\n  else\n    echo \"  WARNING: $lib not found\"\n  fi\ndone\n\n\
+        # ---------------------------------------------------------------\n# OGA artifacts: model_benchmark.exe + onnxruntime-genai.dll, plus\n# model_mm.exe + benchmark_multimodal.py\
+        \ for the VL model tests.\n# ---------------------------------------------------------------\ncp \"${{ runner.workspace }}/oga-artifacts/model_benchmark.exe\" staging/bin/\n\
+        cp \"${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll\" staging/bin/\ncp \"${{ runner.workspace }}/oga-artifacts/model_mm.exe\" staging/bin/\ncp \"${{ runner.workspace\
+        \ }}/oga-artifacts/benchmark_multimodal.py\" staging/bin/\n\n# ---------------------------------------------------------------\n# Python wheels (ORT + OGA cp314) bundled into\
+        \ the artifact under\n# staging/wheels/. Both are cached inside ort-install / oga-artifacts,\n# so cache hits restore them without rebuilding ORT / OGA.\n# ---------------------------------------------------------------\n\
+        mkdir -p staging/wheels\nORT_WHEEL=$(find \"${{ runner.workspace }}/ort-install/wheels\" \\\n  -name \"onnxruntime_directml-*.whl\" -type f | head -1)\nOGA_WHEEL=$(find \"${{\
+        \ runner.workspace }}/oga-artifacts\" \\\n  -name \"onnxruntime_genai_directml-*.whl\" -type f | head -1)\nif [ -z \"$ORT_WHEEL\" ] || [ -z \"$OGA_WHEEL\" ]; then\n  echo \"\
+        ERROR: cp314 wheel(s) missing from cache\"\n  echo \"  ORT: $ORT_WHEEL\"\n  echo \"  OGA: $OGA_WHEEL\"\n  exit 1\nfi\ncp \"$ORT_WHEEL\" staging/wheels/\ncp \"$OGA_WHEEL\" staging/wheels/\n\
+        \necho \"=== Binary sizes ===\"\nls -lh staging/bin/hipgpu.dll staging/bin/custom_kernels*.dll 2>/dev/null || true\n\nmkdir -p dll-sizes\npython -c 'import glob,json,os; b=\"\
+        staging/bin\"; d={}; p=os.path.join(b,\"hipgpu.dll\"); d.update({\"hipgpu.dll\": os.path.getsize(p)} if os.path.isfile(p) else {}); d.update({os.path.basename(x): os.path.getsize(x)\
+        \ for x in sorted(glob.glob(os.path.join(b,\"custom_kernels*.dll\")))}); open(\"dll-sizes/dll-sizes.json\",\"w\",encoding=\"utf-8\",newline=\"\\n\").write(json.dumps(d,indent=2)+\"\
+        \\n\"); print(open(\"dll-sizes/dll-sizes.json\",encoding=\"utf-8\").read())'\n\n# Marker consumed by windows-gpu-test.yml. Absent means the native\n# smoke tests skip; present\
+        \ only when this build opted in.\nCACHE=\"../build/$(basename \"$PWD\")/CMakeCache.txt\"\nif grep -q '^HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS:BOOL=ON$' \"$CACHE\"; then\n  echo \"\
+        Native artifacts enabled; GPU native smoke tests will run\"\n  touch staging/native-artifacts.enabled\nelse\n  echo \"Native artifacts disabled; GPU native smoke tests will skip\"\
+        \nfi\n\necho \"=== Staged package contents ===\"\nfind staging/ -type f | sort\n"
+    - name: Check TurboQuant append build exports
+      shell: bash
+      run: "set -euo pipefail\nfor library in staging/bin/custom_kernels_*.dll; do\n  available=()\n  case \"$library\" in\n    *gfx1151.dll|*gfx11-generic.dll) available=(--available)\
+        \ ;;\n  esac\n  python tools/turboquant/check_unavailable_append.py \"${available[@]}\" \\\n    --library \"$library\" --dll-dir \"$(cygpath -w \"$PWD/staging/bin\")\"\ndone\n"
+    - name: Upload GPU test package
+      uses: actions/upload-artifact@v4
+      with:
+        name: gpu-test-package
+        path: staging/
+        retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
+    - name: Upload DLL sizes
+      uses: actions/upload-artifact@v4
+      with:
+        name: dll-sizes
+        path: dll-sizes/dll-sizes.json
+        retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
+    - name: Stage Python wheel package
+      shell: bash
+      env:
+        VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
+      run: "mkdir -p wheelpkg/wheels\nORT_WHEEL=$(find \"${{ runner.workspace }}/ort-install/wheels\" \\\n  -name \"onnxruntime_directml-*.whl\" -type f | head -1)\nOGA_WHEEL=$(find\
+        \ \"${{ runner.workspace }}/oga-artifacts\" \\\n  -name \"onnxruntime_genai_directml-*.whl\" -type f | head -1)\nEP_WHEEL=$(find \"../build/$(basename \"$PWD\")/python/dist\"\
+        \ \\\n  -name \"onnxruntime_ep_hip-*.whl\" -type f | head -1)\nAMDGPU_WHEEL=$(find \"${{ runner.workspace }}/amdgpu-artifacts\" \\\n  -name \"onnxruntime_ep_amdgpu-*.whl\" -type\
+        \ f | head -1)\nif [ -z \"$ORT_WHEEL\" ] || [ -z \"$OGA_WHEEL\" ] || [ -z \"$EP_WHEEL\" ] || [ -z \"$AMDGPU_WHEEL\" ]; then\n  echo \"ERROR: wheel(s) missing\"\n  echo \"  ORT=$ORT_WHEEL\
+        \ OGA=$OGA_WHEEL EP=$EP_WHEEL AMDGPU=$AMDGPU_WHEEL\"\n  exit 1\nfi\ncp \"$ORT_WHEEL\" \"$OGA_WHEEL\" \"$EP_WHEEL\" \"$AMDGPU_WHEEL\" wheelpkg/wheels/\ncp python/examples/run_onnx.py\
+        \ wheelpkg/\ncp \"${{ runner.workspace }}/oga-artifacts/benchmark-python/\"*.py wheelpkg/\ncurl -fsSL --retry 3 -o wheelpkg/vlm_benchmark.py \\\n  \"https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py\"\
+        \necho \"=== Python wheel package layout ===\"\nfind wheelpkg/ -maxdepth 2 -mindepth 1 | sort\n"
+    - name: Upload Python wheel package
+      uses: actions/upload-artifact@v4
+      with:
+        name: hip-python-package
+        path: wheelpkg/
+        retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
+    - name: Save sccache directory
+      if: always()
+      continue-on-error: true
+      uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/sccache-dir
+        key: sccache-windows-real-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+    needs: slim
+  mock:
+    runs-on: windows-2022
+    concurrency:
+      group: build-windows-mock-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
+      SCCACHE_CACHE_SIZE: 200M
+    steps:
+    - name: Checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        submodules: false
+        fetch-depth: 0
+        show-progress: false
+    - *id001
+    - *id002
+    - name: Download ort-install
+      uses: actions/download-artifact@v4
+      with:
+        artifact-ids: '15465694021'
+        run-id: '46608107360'
+        github-token: ${{ github.token }}
+        repository: ROCm/hip-ep
+        path: ${{ runner.workspace }}/ort-install
+        merge-multiple: true
+    - name: Setup Python 3.14
+      uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+      with:
+        python-version: '3.14'
+    - name: Install pip dependencies
+      run: pip install lit requests
+    - name: Setup MSVC environment
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - name: Prepare sccache local cache
+      shell: bash
+      run: 'echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
+
+        echo "SCCACHE_KEY_DATE=$(date -u +''%Y%m%d'')" >> $GITHUB_ENV
+
+        '
+    - name: Restore sccache directory
+      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/sccache-dir
+        key: sccache-windows-mock-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+        restore-keys: 'sccache-windows-mock-${{ github.ref }}:
+
+          sccache-windows-mock-refs/heads/${{ github.event.repository.default_branch }}:
+
+          '
+    - name: Setup sccache
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Build hip-ep (mock)
+      shell: bash
+      run: "python build.py \\\n  --mock \\\n  --config Release \\\n  --cmake_generator Ninja \\\n  --build_dir \"${{ runner.workspace }}/build/mock\" \\\n  --cmake_prefix_path \"${{\
+        \ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install\"\n"
+    - name: Plugin registrar unit test (sample plugin selected)
+      shell: bash
+      run: 'BUILD="${{ runner.workspace }}/build/mock"
+
+        cmake -B "$BUILD" -DHIPDNN_EP_COMPILER_PLUGINS=sample
+
+        cmake --build "$BUILD" --config Release --target test_static_plugins
+
+        ctest --test-dir "$BUILD" -C Release -R StaticPlugins --output-on-failure
+
+        '
+    - name: Save sccache directory
+      if: always()
+      continue-on-error: true
+      uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+      with:
+        path: ${{ runner.workspace }}/sccache-dir
+        key: sccache-windows-mock-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+    needs: slim
 'on':
   push:
     branches:
