@@ -1,0 +1,39 @@
+name: Verify ref-scoped cache ownership
+on:
+  push:
+    branches: [validation-1695]
+  pull_request:
+    branches: [validation-1695]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - id: snapshot
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          path: scope-probe
+          key: validation-f3b733c24-${{ github.ref }}:v1
+          restore-keys: |
+            validation-f3b733c24-${{ github.ref }}:
+            validation-f3b733c24-refs/heads/validation-1695:
+      - name: Check owner and prepare current snapshot
+        env:
+          MATCH: ${{ steps.snapshot.outputs.cache-matched-key }}
+        run: |
+          set -eu
+          if test -f scope-probe/owner; then
+            owner=$(cat scope-probe/owner)
+            echo "Ref $GITHUB_REF restored $MATCH written by $owner"
+            case "$owner" in "$GITHUB_REF"|refs/heads/validation-1695) ;; *) exit 1;; esac
+          elif test "$GITHUB_EVENT_NAME" = pull_request; then
+            echo "Missing seeded default-branch cache"; exit 1
+          fi
+          mkdir -p scope-probe
+          echo "$GITHUB_REF" > scope-probe/owner
+      - if: steps.snapshot.outputs.cache-hit != 'true'
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
+        with:
+          path: scope-probe
+          key: validation-f3b733c24-${{ github.ref }}:v1
