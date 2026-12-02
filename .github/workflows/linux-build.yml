@@ -52,8 +52,6 @@ jobs:
     needs: build_required
     if: needs.build_required.outputs.run == 'true'
     uses: ./.github/workflows/linux-llvm-package.yml
-    with:
-      variant: x86
 
   build-linux:
     needs: [build_required, llvm]
@@ -143,9 +141,11 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-standard-linux-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
+          # Keep this prefix distinct from RMT because restore-keys uses prefix matching.
           restore-keys: |
-            sccache-linux-
+            sccache-standard-linux-${{ github.ref }}:
+            sccache-standard-linux-refs/heads/${{ github.event.repository.default_branch }}:
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -278,6 +278,8 @@ jobs:
       - name: Build onnx-hipdnn-ep
         run: |
           set -euo pipefail
+          sccache --zero-stats
+          trap 'sccache --show-stats' EXIT
           python3 build.py \
             --config Release \
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
@@ -594,9 +596,9 @@ jobs:
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
       - name: Save sccache directory
-        if: always() && github.ref_name == 'main'
+        if: always()
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-standard-linux-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}

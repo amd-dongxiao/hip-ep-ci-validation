@@ -238,9 +238,8 @@ section once `install/bin/` is populated.
 
 ## LLVM packages used by Linux CI
 
-The Linux build uses an X86 distribution. RMT downloads a separate X86+AMDGPU
-distribution containing the MLIR translation tools, `llc`, and `opt`. Both are
-Release builds for Ubuntu 24.04 x64. The package name includes the target set,
+The ordinary Linux and RMT builds use the same X86+AMDGPU Release distribution
+for Ubuntu 24.04 x64. It includes the MLIR translation tools, `llc`, and `opt`. The package name includes the target set,
 pinned LLVM commit from `cmake/deps.txt`, and Git blob ID of
 `.github/llvm/build.sh`. Change that recipe when changing the package contents
 or toolchain configuration.
@@ -255,7 +254,11 @@ consumers occupy a runner while waiting for publication.
 The publisher checks out the default branch and fetches source directly from
 ROCm/llvm-project. It accepts the reviewed pin, published upstream branch tips,
 and commits reachable from upstream amd-staging or rmt-core branches. PRs that
-change the recipe build a run-local preview until the recipe lands. This also
+change the recipe cache a private preview by package identity and full Git ref.
+Later builds of the same PR can restore it. Shared consumers accept only the
+default-branch publisher’s artifact. Linux and Windows compiler-object caches
+restore the current ref’s snapshot first, then the default branch’s baseline.
+Each build saves under its own ref. This also
 allows a PR introducing the publisher to test packaging before its workflow is
 available on the default branch.
 

@@ -47,7 +47,7 @@ env:
   # The GPU arch the artifact targets. CI runners have no GPU, so it is passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: gfx11-generic
-  SCCACHE_CACHE_SIZE: "200M"
+  SCCACHE_CACHE_SIZE: "1G"
 
 jobs:
   build_required:
@@ -57,8 +57,6 @@ jobs:
     needs: build_required
     if: needs.build_required.outputs.run == 'true'
     uses: ./.github/workflows/linux-llvm-package.yml
-    with:
-      variant: x86-amdgpu
 
   # Prepare ORT in parallel with the LLVM distribution.
   deps-linux-rmt:
@@ -145,14 +143,6 @@ jobs:
         run: |
           echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
           echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
-
-      - name: Restore sccache directory
-        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-rmt-${{ env.SCCACHE_KEY_DATE }}
-          restore-keys: |
-            sccache-linux-rmt-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -305,9 +295,10 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-rmt-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-linux-rmt-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-linux-rmt-
+            sccache-linux-rmt-${{ github.ref }}:
+            sccache-linux-rmt-refs/heads/${{ github.event.repository.default_branch }}:
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -347,6 +338,8 @@ jobs:
       - name: Build onnx-hipdnn-ep
         run: |
           set -euo pipefail
+          sccache --zero-stats
+          trap 'sccache --show-stats' EXIT
           python3 build.py \
             --config Release \
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
@@ -663,9 +656,9 @@ jobs:
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
       - name: Save sccache directory
-        if: always() && github.ref_name == 'main'
+        if: always()
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-rmt-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-linux-rmt-${{ github.ref }}:${{ env.SCCACHE_KEY_DATE }}
