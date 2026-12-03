@@ -58,5 +58,3 @@ if [[ $variant == x86-amdgpu ]]; then
 fi
 tar -C "$prefix" -I 'zstd -T0 -3' -cf "$RUNNER_TEMP/llvm.tar.zst" .
 du -h "$RUNNER_TEMP/llvm.tar.zst"
-
-# Fork-only private preview recipe.

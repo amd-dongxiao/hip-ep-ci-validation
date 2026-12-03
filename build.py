@@ -532,5 +532,3 @@ if __name__ == "__main__":
     except BuildError as exc:
         log.error(str(exc))
         sys.exit(1)
-
-# Fork integration consumer a, phase repeat.
